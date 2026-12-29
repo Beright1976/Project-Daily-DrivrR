@@ -1,0 +1,341 @@
+From: Project Daily DrivrR <daily-drivrr@lokmat-c17s.local>
+Subject: [PATCH] c17s: add clean userspace power/pinctrl bridge for PixArt PAR2802QN
+
+Expose minimal, safe, on-demand userspace power rail control for the C17S
+PixArt PAR2802QN coprocessor (MT6357 ldo_vmch locked to factory-validated
+3.3 V + factory pwr_i2c_uart_pin_af / pwr_i2c_uart_pin_gpio pinmux states)
+without re-introducing any proprietary wiite_* kernel drivers.
+
+All I2C4 (/dev/i2c-4 @ 0x60), UART1 (/dev/ttyS1), GPIO 4/6/8/10 (/dev/gpiochip0),
+health sensor, and BLE logic remains 100% in userspace (c17s_coprocd).
+
+Immutable Hardware Safety Policy:
+- Does NOT modify MT6357 PMIC bounds, MT6370 charger limits, OCV tables, or
+  thermal trip points.
+- Defaults rail OFF at boot to preserve multi-day standby battery life until
+  c17s_coprocd requests power.
+---
+ arch/arm64/boot/dts/mediatek/c17s.dts |  45 +++++++++
+ drivers/misc/Kconfig                  |  11 +++
+ drivers/misc/Makefile                 |   1 +
+ drivers/misc/c17s_coproc_pwr.c        | 193 ++++++++++++++++++++++++++++++++++
+ 4 files changed, 250 insertions(+)
+ create mode 100644 drivers/misc/c17s_coproc_pwr.c
+
+diff --git a/arch/arm64/boot/dts/mediatek/c17s.dts b/arch/arm64/boot/dts/mediatek/c17s.dts
+index 1111111..2222222 100644
+--- a/arch/arm64/boot/dts/mediatek/c17s.dts
++++ b/arch/arm64/boot/dts/mediatek/c17s.dts
+@@ -750,3 +750,47 @@
+ 	cam1_vcamio-supply = <&mt_pmic_vcamio_ldo_reg>;
+ 	status = "okay";
+ };
++
++/* Project Daily DrivrR: PixArt PAR2802QN clean userspace power & pinctrl bridge */
++&pio {
++	c17s_coproc_pins_af: c17s_coproc_pins_af {
++		pins_scl_dat {
++			pinmux = <0x00006901>; /* GPIO 105 -> SCL4 */
++		};
++		pins_sda_dat {
++			pinmux = <0x00006a01>; /* GPIO 106 -> SDA4 */
++		};
++		pins_utx_dat {
++			pinmux = <0x00000001>; /* GPIO 0 -> UTXD1 */
++		};
++		pins_urx_dat {
++			pinmux = <0x00000101>; /* GPIO 1 -> URXD1 */
++		};
++	};
++
++	c17s_coproc_pins_gpio: c17s_coproc_pins_gpio {
++		pins_scl_dat {
++			pinmux = <0x00006900>;
++		};
++		pins_sda_dat {
++			pinmux = <0x00006a00>;
++		};
++		pins_utx_dat {
++			pinmux = <0x00000000>;
++		};
++		pins_urx_dat {
++			pinmux = <0x00000100>;
++		};
++	};
++};
++
++/ {
++	c17s_coproc_pwr: c17s_coproc_pwr {
++		compatible = "lokmat,c17s-coproc-pwr";
++		vhrs-supply = <&mt_pmic_vmch_ldo_reg>;
++		pinctrl-names = "af", "gpio";
++		pinctrl-0 = <&c17s_coproc_pins_af>;
++		pinctrl-1 = <&c17s_coproc_pins_gpio>;
++		status = "okay";
++	};
++};
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 1111111..2222222 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -789,6 +789,15 @@ config MEMORY_STATE_TIME
+ 	help
+ 	  Memory time statistics exported to /sys/kernel/memory_state_time
+ 
++config C17S_COPROC_PWR
++	bool "LOKMAT C17S PixArt PAR2802QN userspace power/pinctrl bridge"
++	depends on OF && REGULATOR
++	help
++	  Minimal open-source platform driver exposing safe on-demand 3.3V
++	  ldo_vmch power control and I2C4/UART1 pinctrl switching at
++	  /sys/devices/platform/c17s_coproc_pwr/ for userspace daemons
++	  (c17s_coprocd). Keeps all sensor and BLE protocol logic in userspace.
++
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+ source "drivers/misc/cb710/Kconfig"
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index 1111111..2222222 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -57,6 +57,7 @@ obj-$(CONFIG_PANEL)             += panel.o
+ 
+ obj-$(CONFIG_UID_SYS_STATS)	+= uid_sys_stats.o
+ obj-$(CONFIG_MEMORY_STATE_TIME)	+= memory_state_time.o
++obj-$(CONFIG_C17S_COPROC_PWR)	+= c17s_coproc_pwr.o
+ obj-$(CONFIG_ARCH_MEDIATEK) += mediatek/
+ obj-$(CONFIG_MEDIATEK_SOLUTION) += mediatek/
+ lkdtm-$(CONFIG_LKDTM)		+= lkdtm_core.o
+diff --git a/drivers/misc/c17s_coproc_pwr.c b/drivers/misc/c17s_coproc_pwr.c
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/drivers/misc/c17s_coproc_pwr.c
+@@ -0,0 +1,225 @@
++/*
++ * LOKMAT APPLLP 5 MAX (C17S) PixArt PAR2802QN Userspace Power & Pinctrl Bridge
++ *
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Strictly manages the factory-validated 3.3V MT6357 ldo_vmch rail and
++ * I2C4/UART1 pinmux states for userspace daemon c17s_coprocd.
++ */
++
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/platform_device.h>
++#include <linux/regulator/consumer.h>
++#include <linux/sysfs.h>
++
++#define C17S_COPROC_RAIL_UV 3300000
++
++struct c17s_coproc_pwr {
++	struct device *dev;
++	struct mutex lock;
++	struct regulator *vhrs;
++	struct pinctrl *pinctrl;
++	struct pinctrl_state *pins_af;
++	struct pinctrl_state *pins_gpio;
++	bool enabled;
++	bool af_active;
++};
++
++static int c17s_coproc_set_pinctrl(struct c17s_coproc_pwr *ctx, bool af)
++{
++	struct pinctrl_state *st = af ? ctx->pins_af : ctx->pins_gpio;
++	int ret;
++
++	if (IS_ERR_OR_NULL(ctx->pinctrl) || IS_ERR_OR_NULL(st))
++		return 0;
++
++	ret = pinctrl_select_state(ctx->pinctrl, st);
++	if (!ret)
++		ctx->af_active = af;
++	return ret;
++}
++
++static int c17s_coproc_set_power(struct c17s_coproc_pwr *ctx, bool on)
++{
++	int ret;
++
++	if (on == ctx->enabled)
++		return 0;
++
++	if (on) {
++		ret = regulator_set_voltage(ctx->vhrs,
++					    C17S_COPROC_RAIL_UV,
++					    C17S_COPROC_RAIL_UV);
++		if (ret) {
++			dev_err(ctx->dev, "failed to set vhrs=3.3V: %d\n", ret);
++			return ret;
++		}
++		ret = regulator_enable(ctx->vhrs);
++		if (ret) {
++			dev_err(ctx->dev, "failed to enable vhrs: %d\n", ret);
++			return ret;
++		}
++		msleep(20);
++		c17s_coproc_set_pinctrl(ctx, true);
++		ctx->enabled = true;
++	} else {
++		c17s_coproc_set_pinctrl(ctx, false);
++		ret = regulator_disable(ctx->vhrs);
++		if (ret) {
++			dev_err(ctx->dev, "failed to disable vhrs: %d\n", ret);
++			return ret;
++		}
++		ctx->enabled = false;
++	}
++	return 0;
++}
++
++static ssize_t power_on_show(struct device *dev,
++			     struct device_attribute *attr, char *buf)
++{
++	struct c17s_coproc_pwr *ctx = dev_get_drvdata(dev);
++
++	return scnprintf(buf, PAGE_SIZE, "%d\n", ctx->enabled ? 1 : 0);
++}
++
++static ssize_t power_on_store(struct device *dev,
++			      struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct c17s_coproc_pwr *ctx = dev_get_drvdata(dev);
++	int ret = 0;
++
++	mutex_lock(&ctx->lock);
++	if (sysfs_streq(buf, "1") || sysfs_streq(buf, "enabled") ||
++	    sysfs_streq(buf, "on")) {
++		ret = c17s_coproc_set_power(ctx, true);
++	} else if (sysfs_streq(buf, "0") || sysfs_streq(buf, "disabled") ||
++		   sysfs_streq(buf, "off")) {
++		ret = c17s_coproc_set_power(ctx, false);
++	} else if (sysfs_streq(buf, "cycle") || sysfs_streq(buf, "reset")) {
++		if (ctx->enabled) {
++			ret = c17s_coproc_set_power(ctx, false);
++			if (!ret)
++				msleep(25);
++		}
++		if (!ret)
++			ret = c17s_coproc_set_power(ctx, true);
++	} else {
++		ret = -EINVAL;
++	}
++	mutex_unlock(&ctx->lock);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(power_on);
++
++static ssize_t pinctrl_mode_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct c17s_coproc_pwr *ctx = dev_get_drvdata(dev);
++
++	return scnprintf(buf, PAGE_SIZE, "%s\n", ctx->af_active ? "af" : "gpio");
++}
++
++static ssize_t pinctrl_mode_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct c17s_coproc_pwr *ctx = dev_get_drvdata(dev);
++	int ret;
++
++	mutex_lock(&ctx->lock);
++	if (sysfs_streq(buf, "af"))
++		ret = c17s_coproc_set_pinctrl(ctx, true);
++	else if (sysfs_streq(buf, "gpio"))
++		ret = c17s_coproc_set_pinctrl(ctx, false);
++	else
++		ret = -EINVAL;
++	mutex_unlock(&ctx->lock);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(pinctrl_mode);
++
++static struct attribute *c17s_coproc_pwr_attrs[] = {
++	&dev_attr_power_on.attr,
++	&dev_attr_pinctrl_mode.attr,
++	NULL,
++};
++
++static const struct attribute_group c17s_coproc_pwr_group = {
++	.attrs = c17s_coproc_pwr_attrs,
++};
++
++static int c17s_coproc_pwr_probe(struct platform_device *pdev)
++{
++	struct c17s_coproc_pwr *ctx;
++	int ret;
++
++	ctx = devm_kzalloc(&pdev->dev, sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++
++	ctx->dev = &pdev->dev;
++	mutex_init(&ctx->lock);
++
++	ctx->vhrs = devm_regulator_get(&pdev->dev, "vhrs");
++	if (IS_ERR(ctx->vhrs)) {
++		dev_err(&pdev->dev, "failed to get vhrs regulator: %ld\n",
++			PTR_ERR(ctx->vhrs));
++		return PTR_ERR(ctx->vhrs);
++	}
++
++	ctx->pinctrl = devm_pinctrl_get(&pdev->dev);
++	if (!IS_ERR(ctx->pinctrl)) {
++		ctx->pins_af = pinctrl_lookup_state(ctx->pinctrl, "af");
++		ctx->pins_gpio = pinctrl_lookup_state(ctx->pinctrl, "gpio");
++	}
++
++	platform_set_drvdata(pdev, ctx);
++	ret = sysfs_create_group(&pdev->dev.kobj, &c17s_coproc_pwr_group);
++	if (ret) {
++		dev_err(&pdev->dev, "failed to create sysfs group: %d\n", ret);
++		return ret;
++	}
++
++	dev_info(&pdev->dev, "PixArt PAR2802QN userspace power bridge ready (rail OFF)\n");
++	return 0;
++}
++
++static int c17s_coproc_pwr_remove(struct platform_device *pdev)
++{
++	struct c17s_coproc_pwr *ctx = platform_get_drvdata(pdev);
++
++	sysfs_remove_group(&pdev->dev.kobj, &c17s_coproc_pwr_group);
++	mutex_lock(&ctx->lock);
++	if (ctx->enabled)
++		c17s_coproc_set_power(ctx, false);
++	mutex_unlock(&ctx->lock);
++	return 0;
++}
++
++static const struct of_device_id c17s_coproc_pwr_of_match[] = {
++	{ .compatible = "lokmat,c17s-coproc-pwr" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, c17s_coproc_pwr_of_match);
++
++static struct platform_driver c17s_coproc_pwr_driver = {
++	.probe = c17s_coproc_pwr_probe,
++	.remove = c17s_coproc_pwr_remove,
++	.driver = {
++		.name = "c17s_coproc_pwr",
++		.of_match_table = c17s_coproc_pwr_of_match,
++	},
++};
++module_platform_driver(c17s_coproc_pwr_driver);
++
++MODULE_DESCRIPTION("LOKMAT C17S PixArt PAR2802QN Userspace Power & Pinctrl Bridge");
++MODULE_LICENSE("GPL v2");
+-- 
+2.34.1

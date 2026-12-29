@@ -1,0 +1,16 @@
+# Project Daily DrivrR — Clean Userspace Hardware Access Kernel Fragment
+# Target: LOKMAT APPLLP 5 MAX (C17S, MT6762V/WB / MT6765, Linux 4.9.190+)
+# Safe to apply on top of clean c17s-aosp10 alone OR combined with Project Black Boxx.
+
+# Clean open-source PixArt PAR2802QN power rail + pinctrl userspace bridge
+# Strictly enforces factory-validated 3.3V on MT6357 ldo_vmch (never modifies PMIC bounds)
+CONFIG_C17S_COPROC_PWR=y
+
+# Userspace I2C4 (/dev/i2c-4 @ 0x60) and GPIO chardev (/dev/gpiochip0)
+CONFIG_I2C_CHARDEV=y
+CONFIG_GPIOLIB=y
+
+# Bluetooth HCI UART (H4) for optional Phase B secondary BLE research radio over /dev/ttyS1
+CONFIG_BT=y
+CONFIG_BT_HCIUART=y
+CONFIG_BT_HCIUART_H4=y

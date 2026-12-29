@@ -1,0 +1,4 @@
+# Project Daily DrivrR — PixArt PAR2802QN & Secondary BLE Radio device nodes
+/dev/i2c-4                0660   root       system
+/dev/ttyS1                0660   root       bluetooth
+/dev/gpiochip0            0660   root       system

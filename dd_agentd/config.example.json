@@ -1,0 +1,41 @@
+{
+  "active_provider": "nvidia_nim",
+  "policy_tier": "confirm_root",
+  "providers": {
+    "nvidia_nim": {
+      "type": "openai_compat",
+      "label": "NVIDIA NIM (Free Tier)",
+      "base_url": "https://integrate.api.nvidia.com/v1/chat/completions",
+      "model": "meta/llama-3.3-70b-instruct",
+      "api_key": ""
+    },
+    "openai": {
+      "type": "openai_compat",
+      "label": "ChatGPT / OpenAI",
+      "base_url": "https://api.openai.com/v1/chat/completions",
+      "model": "gpt-4o-mini",
+      "api_key": ""
+    },
+    "gemini": {
+      "type": "gemini",
+      "label": "Google Gemini",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/models",
+      "model": "gemini-2.5-flash",
+      "api_key": ""
+    },
+    "anthropic": {
+      "type": "anthropic",
+      "label": "Anthropic Claude API",
+      "base_url": "https://api.anthropic.com/v1/messages",
+      "model": "claude-sonnet-4-20250514",
+      "api_key": ""
+    },
+    "local_llm": {
+      "type": "openai_compat",
+      "label": "Local LLM (llama.cpp / Ollama)",
+      "base_url": "http://127.0.0.1:8080/v1/chat/completions",
+      "model": "qwen2.5-1.5b-instruct",
+      "api_key": "local"
+    }
+  }
+}
