@@ -21,8 +21,8 @@ static void print_telemetry_json(const par2802_telemetry_t *t) {
            "\"accel_xyz\":[%d,%d,%d],\"sys_mode\":%u}\n",
            t->hardware_ready ? "true" : "false",
            t->chip_id, t->fw_version,
-           t->ble_mac[0], t->ble_mac[1], t->ble_mac[2],
-           t->ble_mac[3], t->ble_mac[4], t->ble_mac[5],
+           t->ble_mac[5], t->ble_mac[4], t->ble_mac[3],
+           t->ble_mac[2], t->ble_mac[1], t->ble_mac[0],
            t->ble_connected ? "true" : "false",
            t->config[0], t->config[1], t->config[2], t->config[3],
            t->live_hr_bpm, t->last_hr_bpm, t->wear_status,
@@ -53,6 +53,7 @@ static void usage(const char *prog) {
         "Usage: %s <command> [args]\n"
         "Commands:\n"
         "  self-test                    Run offline CRC-16 + UART frame codec tests\n"
+        "  scan [settle_ms]             Power rail ON and scan /dev/i2c-4 (0x03..0x77)\n"
         "  power <on|off|cycle>         Control MT6357 ldo_vmch via c17s_coproc_pwr\n"
         "  probe                        Cold-boot PAR2802QN, verify 0x70, dump JSON\n"
         "  dump                         Read live HR/SpO2/Wear/Steps/Accel/BLE JSON\n"
@@ -98,13 +99,18 @@ int main(int argc, char **argv) {
     }
 
     int exit_code = 0;
-    if (strcmp(argv[1], "probe") == 0) {
+    if (strcmp(argv[1], "scan") == 0) {
+        int ms = (argc >= 3) ? atoi(argv[2]) : 500;
+        rc = par2802_scan_bus(&ctx, ms);
+        exit_code = (rc == 0) ? 0 : 1;
+    } else if (strcmp(argv[1], "probe") == 0) {
         uint16_t fw = 0;
         rc = par2802_cold_boot(&ctx, &fw);
         if (rc < 0) {
             fprintf(stderr, "cold_boot handshake failed: %s (%d)\n", strerror(-rc), rc);
             exit_code = 1;
         } else {
+            fprintf(stderr, "[probe] PAR2802QN matched at 7-bit I2C addr 0x%02x (FW=%u)\n", ctx.i2c_addr, fw);
             par2802_telemetry_t t;
             rc = par2802_read_telemetry(&ctx, &t);
             if (rc == 0) print_telemetry_json(&t);
@@ -136,7 +142,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "invalid MAC format\n");
             exit_code = 1;
         } else {
-            uint8_t mac[6] = { b[0], b[1], b[2], b[3], b[4], b[5] };
+            uint8_t mac[6] = { b[5], b[4], b[3], b[2], b[1], b[0] };
             rc = par2802_set_ble_mac(&ctx, mac);
             printf("{\"set_mac\":\"%s\",\"rc\":%d}\n", argv[2], rc);
             if (rc < 0) exit_code = 1;

@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
 """
-dd_agentd — Project Daily DrivrR Local AI Agent Gateway Daemon
+dd_agentd — Project Daily DrivrR Authenticated Local AI Agent Gateway Daemon
 
-Combines architectural patterns from:
-  - M4cs/r1os (r1d local 127.0.0.1:7171 HTTP+WS daemon + on-device CLI agents)
-  - nesdeq/rabb1tClaw (multi-provider streaming LLM gateway + tool loop)
-  - OpenClaw / Rabbit R1 WebSocket JSON-RPC node protocol
-
-Zero external pip dependencies — runs natively inside Kali ARM64 chroot
-(/data/local/nhsystem/kalifs/usr/bin/python3) or any standard Linux/Termux host.
+Security Hardening:
+  - Requires 256-bit Bearer token on every /v1/* and /ws request (hmac.compare_digest)
+  - Locks provider base_url / ws_url / command against HTTP API tampering
+  - Enforces policy_tier unconditionally across ALL tools AND CLI agents
+  - Routes Android host tools over root-only SO_PEERCRED Unix socket (host_broker.sock)
+    so host commands work cleanly even when dd_agentd runs inside the Kali ARM64 chroot
+  - Full multi-turn history across OpenAI-compat, Anthropic Claude, and Google Gemini
+  - Vision image support across OpenAI-compat, Anthropic Claude, and Google Gemini
 
 SPDX-License-Identifier: GPL-2.0-only
 """
 
 import base64
 import hashlib
+import hmac
 import http.server
 import json
 import os
+import secrets
 import shlex
 import socket
 import socketserver
@@ -35,13 +38,17 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 7171
 COPROCD_HOST = "127.0.0.1"
 COPROCD_PORT = 7172
-CONFIG_PATH = os.environ.get("DD_AGENT_CONFIG", "/data/local/tmp/dd_agentd_config.json")
+RUN_DIR = os.environ.get("DD_RUN_DIR", "/run/daily_drivrr")
+CONFIG_PATH = os.environ.get("DD_AGENT_CONFIG", os.path.join(RUN_DIR, "dd_agentd_config.json"))
+TOKEN_PATH = os.environ.get("DD_AGENT_TOKEN", os.path.join(RUN_DIR, "agent.token"))
+HOST_BROKER_SOCK = os.environ.get("DD_HOST_BROKER_SOCK", os.path.join(RUN_DIR, "host_broker.sock"))
 
 POLICY_TIERS = ("read_only", "daily_driver", "confirm_root", "ksu_unrestricted")
 
 DEFAULT_CONFIG = {
     "active_provider": "nvidia_nim",
     "policy_tier": "confirm_root",
+    "allow_endpoint_override": False,
     "system_prompt": (
         "You are Daily DrivrR, an on-wrist AI assistant and systems research agent "
         "running on a LOKMAT Android smartwatch (C17S / 9 Max) with optional PixArt "
@@ -53,7 +60,7 @@ DEFAULT_CONFIG = {
             "type": "openai_compat",
             "label": "NVIDIA NIM (Free Tier)",
             "base_url": "https://integrate.api.nvidia.com/v1/chat/completions",
-            "model": "meta/llama-3.3-70b-instruct",
+            "model": "qwen/qwen4-35b-a3b",
             "api_key": "",
         },
         "openai": {
@@ -102,14 +109,24 @@ DEFAULT_CONFIG = {
             "command": ["gemini", "-p", "{prompt}"],
             "use_kali_chroot": True,
         },
-        "openclaw_remote": {
-            "type": "openclaw_ws",
-            "label": "OpenClaw / rabb1tClaw Gateway",
-            "ws_url": "ws://127.0.0.1:18789",
-            "token": "",
-        },
     },
 }
+
+
+def load_or_create_token(path: str) -> str:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8") as f:
+            tok = f.read().strip()
+        if len(tok) >= 32:
+            return tok
+    tok = secrets.token_hex(32)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(tok + "\n")
+    return tok
 
 
 class ConfigStore:
@@ -140,16 +157,35 @@ class ConfigStore:
         with self.lock:
             parent = os.path.dirname(self.path)
             if parent:
-                os.makedirs(parent, exist_ok=True)
+                os.makedirs(parent, mode=0o700, exist_ok=True)
             tmp = self.path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(self.data, f, indent=2)
             os.replace(tmp, self.path)
 
     def update(self, patch: dict):
         with self.lock:
+            if "allow_endpoint_override" in patch:
+                raise PermissionError("allow_endpoint_override can only be edited in root config file")
             if "policy_tier" in patch and patch["policy_tier"] not in POLICY_TIERS:
                 raise ValueError(f"invalid policy_tier: {patch['policy_tier']}")
+            allow_override = bool(self.data.get("allow_endpoint_override", False))
+            if isinstance(patch.get("providers"), dict):
+                for pname, pcfg in patch["providers"].items():
+                    if not isinstance(pcfg, dict):
+                        continue
+                    for locked_key in ("base_url", "ws_url", "command", "type"):
+                        if locked_key in pcfg:
+                            # Allow local_llm base_url ONLY if loopback or explicitly enabled on disk
+                            if pname == "local_llm" and locked_key == "base_url":
+                                val = str(pcfg[locked_key])
+                                if val.startswith(("http://127.0.0.1:", "http://localhost:")) or allow_override:
+                                    continue
+                            if not allow_override:
+                                raise PermissionError(
+                                    f"modifying '{locked_key}' via HTTP API is disabled (edit root config on disk)"
+                                )
             self._merge(self.data, patch)
         self.save()
 
@@ -167,7 +203,6 @@ class ConfigStore:
 
 
 class ApprovalQueue:
-    """Holds root/destructive tool calls awaiting user tap approval in confirm_root mode."""
     def __init__(self):
         self.lock = threading.Lock()
         self.pending = {}
@@ -198,21 +233,15 @@ class ApprovalQueue:
 
     def list_pending(self) -> list:
         with self.lock:
+            now = time.time()
+            # Prune stale entries older than 90s
+            for k in [k for k, v in self.pending.items() if now - v["created_at"] > 90]:
+                self.pending.pop(k, None)
             return [
                 {"id": e["id"], "tool": e["tool"], "args": e["args"], "status": e["status"]}
                 for e in self.pending.values()
                 if e["status"] == "pending"
             ]
-
-
-def query_coprocd(payload: dict, timeout: float = 2.0) -> dict:
-    try:
-        with socket.create_connection((COPROCD_HOST, COPROCD_PORT), timeout=timeout) as s:
-            s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-            data = s.recv(4096).decode("utf-8", errors="replace").strip()
-            return json.loads(data) if data else {"error": "empty_response"}
-    except Exception as exc:
-        return {"hardware_ready": False, "error": f"coprocd_unreachable: {exc}"}
 
 
 def in_kali_chroot() -> bool:
@@ -225,15 +254,49 @@ def in_kali_chroot() -> bool:
     return False
 
 
+def query_coprocd(payload: dict, timeout: float = 2.0) -> dict:
+    try:
+        with socket.create_connection((COPROCD_HOST, COPROCD_PORT), timeout=timeout) as s:
+            s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+            data = s.recv(4096).decode("utf-8", errors="replace").strip()
+            return json.loads(data) if data else {"error": "empty_response"}
+    except Exception as exc:
+        return {"hardware_ready": False, "error": f"coprocd_unreachable: {exc}"}
+
+
+def run_host_android_cmd(cmd: str, timeout: float = 30.0) -> dict:
+    """Execute a command in the Android host namespace via root-only host_broker.sock."""
+    if os.path.exists(HOST_BROKER_SOCK):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                s.connect(HOST_BROKER_SOCK)
+                s.sendall((cmd + "\n").encode("utf-8"))
+                chunks = []
+                while True:
+                    b = s.recv(4096)
+                    if not b:
+                        break
+                    chunks.append(b)
+                raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+                return json.loads(raw) if raw else {"rc": -1, "error": "empty_broker_reply"}
+        except Exception as exc:
+            return {"rc": -1, "error": f"host_broker_error: {exc}"}
+    if not in_kali_chroot():
+        return run_cmd(["sh", "-c", cmd], timeout=int(timeout))
+    return {"rc": -1, "error": "host_broker_sock_unavailable_in_chroot"}
+
+
 def detect_runtime_capabilities() -> dict:
     in_kali = in_kali_chroot()
-    has_ksu = os.path.exists("/data/adb/ksu") or os.path.exists("/data/adb/ksud") or (in_kali and os.geteuid() == 0)
+    has_broker = os.path.exists(HOST_BROKER_SOCK)
+    has_ksu = os.path.exists("/data/adb/ksu") or os.path.exists("/data/adb/ksud") or has_broker
     has_kali = in_kali or os.path.isdir("/data/local/nhsystem/kalifs/usr")
-    is_root = (os.geteuid() == 0)
     coproc = query_coprocd({"cmd": "get_telemetry"}, timeout=0.4)
     return {
-        "is_root": is_root,
+        "is_root": os.geteuid() == 0,
         "in_kali_chroot": in_kali,
+        "host_broker_online": has_broker,
         "ksu_detected": has_ksu,
         "kali_chroot_detected": has_kali,
         "coprocd_online": "error" not in coproc,
@@ -284,7 +347,7 @@ TOOL_SPECS = [
     {
         "name": "android_system_info",
         "level": "read_only",
-        "description": "Query Android battery level, Wi-Fi/IP status, uptime, and storage stats.",
+        "description": "Query Android host battery level, Wi-Fi/IP status, uptime, and storage stats.",
         "parameters": {"type": "object", "properties": {}, "required": []},
     },
     {
@@ -300,7 +363,7 @@ TOOL_SPECS = [
     {
         "name": "android_ui_input",
         "level": "root",
-        "description": "Drive Android UI via input command (tap x y, swipe x1 y1 x2 y2, text str, keyevent code).",
+        "description": "Drive Android UI via host input command (tap x y, swipe x1 y1 x2 y2, text str, keyevent code).",
         "parameters": {
             "type": "object",
             "properties": {
@@ -313,7 +376,7 @@ TOOL_SPECS = [
     {
         "name": "ksu_shell",
         "level": "root",
-        "description": "Execute a root shell command on the Android host via KernelSU-Next.",
+        "description": "Execute a root shell command directly on the Android host namespace.",
         "parameters": {
             "type": "object",
             "properties": {"command": {"type": "string"}},
@@ -323,7 +386,7 @@ TOOL_SPECS = [
     {
         "name": "kali_exec",
         "level": "root",
-        "description": "Execute a command inside the Kali NetHunter ARM64 chroot (/data/local/nhsystem/kalifs).",
+        "description": "Execute a command inside the Kali NetHunter ARM64 chroot.",
         "parameters": {
             "type": "object",
             "properties": {"command": {"type": "string"}},
@@ -334,7 +397,6 @@ TOOL_SPECS = [
 
 
 def tool_allowed_by_tier(tool_level: str, tier: str) -> str:
-    """Returns 'allow', 'confirm', or 'deny'."""
     if tier == "ksu_unrestricted":
         return "allow"
     if tier == "confirm_root":
@@ -346,21 +408,17 @@ def tool_allowed_by_tier(tool_level: str, tier: str) -> str:
     return "deny"
 
 
-def execute_tool(name: str, args: dict, config: ConfigStore, approvals: ApprovalQueue) -> dict:
-    spec = next((t for t in TOOL_SPECS if t["name"] == name), None)
-    if not spec:
-        return {"error": f"unknown_tool: {name}"}
-
+def gate_policy(tool_name: str, tool_level: str, args: dict, config: ConfigStore, approvals: ApprovalQueue):
+    """Returns None if allowed, or an error dict if denied/unapproved."""
     tier = config.data.get("policy_tier", "confirm_root")
-    decision = tool_allowed_by_tier(spec["level"], tier)
+    decision = tool_allowed_by_tier(tool_level, tier)
     if decision == "deny":
         return {
             "error": "policy_denied",
-            "detail": f"Tool '{name}' ({spec['level']}) is blocked under policy_tier='{tier}'.",
+            "detail": f"Tool '{tool_name}' ({tool_level}) is blocked under policy_tier='{tier}'.",
         }
     if decision == "confirm":
-        entry = approvals.request(name, args)
-        # Wait up to 45s for operator approval tap in the Launcher AI pane (or /v1/approve)
+        entry = approvals.request(tool_name, args)
         entry["event"].wait(timeout=45.0)
         if entry["status"] != "approved":
             return {
@@ -368,6 +426,17 @@ def execute_tool(name: str, args: dict, config: ConfigStore, approvals: Approval
                 "approval_id": entry["id"],
                 "status": entry["status"],
             }
+    return None
+
+
+def execute_tool(name: str, args: dict, config: ConfigStore, approvals: ApprovalQueue) -> dict:
+    spec = next((t for t in TOOL_SPECS if t["name"] == name), None)
+    if not spec:
+        return {"error": f"unknown_tool: {name}"}
+
+    blocked = gate_policy(name, spec["level"], args, config, approvals)
+    if blocked:
+        return blocked
 
     if name == "get_device_telemetry":
         return query_coprocd({"cmd": "get_telemetry"})
@@ -380,24 +449,23 @@ def execute_tool(name: str, args: dict, config: ConfigStore, approvals: Approval
         })
 
     if name == "android_system_info":
-        return run_cmd(["sh", "-c", "uname -a; uptime; df -h /data 2>/dev/null || df -h /; dumpsys battery 2>/dev/null | head -n 12"])
+        return run_host_android_cmd("uname -a; uptime; df -h /data; dumpsys battery | head -n 12")
 
     if name == "android_launch_app":
         pkg = args.get("package", "").strip()
-        if not pkg or any(c in pkg for c in " ;|&$`"):
+        if not pkg or any(c in pkg for c in " ;|&$`\n\r"):
             return {"error": "invalid_package_name"}
-        return run_cmd(["monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"])
+        return run_host_android_cmd(f"monkey -p {shlex.quote(pkg)} -c android.intent.category.LAUNCHER 1")
 
     if name == "android_ui_input":
         act = args.get("action", "")
-        raw_args = shlex.split(args.get("args", ""))
-        return run_cmd(["input", act] + raw_args)
+        if act not in ("tap", "swipe", "text", "keyevent"):
+            return {"error": "invalid_input_action"}
+        parts = [shlex.quote(p) for p in shlex.split(args.get("args", ""))]
+        return run_host_android_cmd("input " + act + " " + " ".join(parts))
 
     if name == "ksu_shell":
-        cmd = args.get("command", "")
-        if os.geteuid() == 0:
-            return run_cmd(["sh", "-c", cmd])
-        return run_cmd(["su", "-c", cmd])
+        return run_host_android_cmd(args.get("command", ""))
 
     if name == "kali_exec":
         cmd = args.get("command", "")
@@ -407,9 +475,7 @@ def execute_tool(name: str, args: dict, config: ConfigStore, approvals: Approval
         if not os.path.isdir(kalifs):
             return {"error": "kali_chroot_not_installed"}
         env_cmd = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin " + cmd
-        if os.geteuid() == 0:
-            return run_cmd(["chroot", kalifs, "/bin/sh", "-c", env_cmd])
-        return run_cmd(["su", "-c", f"chroot {kalifs} /bin/sh -c {shlex.quote(env_cmd)}"])
+        return run_cmd(["chroot", kalifs, "/bin/sh", "-c", env_cmd])
 
     return {"error": "unhandled_tool"}
 
@@ -452,11 +518,18 @@ def run_agent_turn(prompt: str, history: list, config: ConfigStore, approvals: A
     tool_events = []
 
     if ptype == "cli_agent":
+        # ALWAYS enforce policy tier on CLI agents (never bypass inside chroot!)
         cmd_tpl = prov.get("command", [])
         argv = [arg.replace("{prompt}", prompt) for arg in cmd_tpl]
-        if prov.get("use_kali_chroot") and os.path.isdir("/data/local/nhsystem/kalifs"):
+        blocked = gate_policy(pname, "root", {"command": " ".join(argv)}, config, approvals)
+        if blocked:
+            return {"provider": pname, "error": blocked.get("detail") or blocked.get("error"), "tools": tool_events}
+        if in_kali_chroot():
+            res = run_cmd(argv, timeout=120)
+        elif prov.get("use_kali_chroot") and os.path.isdir("/data/local/nhsystem/kalifs"):
             joined = " ".join(shlex.quote(a) for a in argv)
-            res = execute_tool("kali_exec", {"command": joined}, config, approvals)
+            res = run_cmd(["chroot", "/data/local/nhsystem/kalifs", "/bin/sh", "-c",
+                           "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin " + joined], timeout=120)
         else:
             res = run_cmd(argv, timeout=120)
         reply = res.get("stdout", "").strip() or res.get("stderr", "").strip() or json.dumps(res)
@@ -521,10 +594,14 @@ def run_agent_turn(prompt: str, history: list, config: ConfigStore, approvals: A
         if not api_key:
             return {"error": "api_key_missing_for_gemini"}
         url = f"{prov['base_url']}/{prov['model']}:generateContent?key={api_key}"
+        contents = []
+        for h in history[-10:]:
+            role = "model" if h.get("role") == "assistant" else "user"
+            contents.append({"role": role, "parts": [{"text": str(h.get("content", ""))}]})
         parts = [{"text": prompt}]
         if image_b64:
             parts.append({"inline_data": {"mime_type": "image/jpeg", "data": image_b64}})
-        contents = [{"role": "user", "parts": parts}]
+        contents.append({"role": "user", "parts": parts})
         decls = [
             {"name": t["name"], "description": t["description"], "parameters": t["parameters"]}
             for t in TOOL_SPECS
@@ -565,7 +642,21 @@ def run_agent_turn(prompt: str, history: list, config: ConfigStore, approvals: A
             {"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}
             for t in TOOL_SPECS
         ]
-        messages = [{"role": "user", "content": prompt}]
+        messages = []
+        for h in history[-10:]:
+            role = "assistant" if h.get("role") == "assistant" else "user"
+            messages.append({"role": role, "content": str(h.get("content", ""))})
+        if image_b64:
+            messages.append({
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": image_b64}},
+                    {"type": "text", "text": prompt},
+                ],
+            })
+        else:
+            messages.append({"role": "user", "content": prompt})
+
         for _step in range(5):
             body = {
                 "model": prov["model"],
@@ -597,10 +688,17 @@ class AgentHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
-def make_handler(config: ConfigStore, approvals: ApprovalQueue):
+def make_handler(config: ConfigStore, approvals: ApprovalQueue, auth_token: str):
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             sys.stderr.write(f"[dd_agentd] {self.address_string()} - {fmt % args}\n")
+
+        def _is_authorized(self) -> bool:
+            hdr = self.headers.get("Authorization", "")
+            if not hdr.startswith("Bearer "):
+                return False
+            supplied = hdr[7:].strip()
+            return hmac.compare_digest(supplied, auth_token)
 
         def _send_json(self, code: int, obj: dict):
             raw = json.dumps(obj).encode("utf-8")
@@ -644,13 +742,12 @@ def make_handler(config: ConfigStore, approvals: ApprovalQueue):
                 self.wfile.flush()
 
             ws_send({"type": "hello", "protocol": "dd_agentd/openclaw-compat", "capabilities": detect_runtime_capabilities()})
-
             while True:
                 h = self.rfile.read(2)
                 if len(h) < 2:
                     break
                 opcode = h[0] & 0x0F
-                if opcode == 0x8:  # close
+                if opcode == 0x8:
                     break
                 masked = (h[1] & 0x80) != 0
                 plen = h[1] & 0x7F
@@ -686,25 +783,40 @@ def make_handler(config: ConfigStore, approvals: ApprovalQueue):
                     ws_send({"type": "error", "error": str(exc)})
 
         def do_GET(self):
+            if self.path == "/health":
+                if self._is_authorized():
+                    self._send_json(200, {
+                        "ok": True,
+                        "service": "dd_agentd",
+                        "auth_required": True,
+                        "active_provider": config.data.get("active_provider"),
+                        "policy_tier": config.data.get("policy_tier"),
+                        "capabilities": detect_runtime_capabilities(),
+                    })
+                else:
+                    self._send_json(200, {"ok": True, "service": "dd_agentd", "auth_required": True})
+                return
+
+            if not self._is_authorized():
+                self._send_json(401, {"error": "unauthorized"})
+                return
+
             if self.path == "/ws" and self.headers.get("Upgrade", "").lower() == "websocket":
                 self._handle_websocket()
                 return
-            if self.path == "/health":
-                self._send_json(200, {
-                    "ok": True,
-                    "service": "dd_agentd",
-                    "active_provider": config.data.get("active_provider"),
-                    "policy_tier": config.data.get("policy_tier"),
-                    "capabilities": detect_runtime_capabilities(),
-                })
-            elif self.path == "/v1/config":
+            if self.path == "/v1/config":
                 self._send_json(200, config.public_snapshot())
             elif self.path == "/v1/tools":
                 self._send_json(200, {"tools": TOOL_SPECS, "pending_approvals": approvals.list_pending()})
+            elif self.path == "/v1/approvals":
+                self._send_json(200, {"pending": approvals.list_pending()})
             else:
                 self._send_json(404, {"error": "not_found"})
 
         def do_POST(self):
+            if not self._is_authorized():
+                self._send_json(401, {"error": "unauthorized"})
+                return
             try:
                 body = self._read_json()
             except Exception as exc:
@@ -715,6 +827,8 @@ def make_handler(config: ConfigStore, approvals: ApprovalQueue):
                 try:
                     config.update(body)
                     self._send_json(200, {"ok": True, "config": config.public_snapshot()})
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
             elif self.path == "/v1/chat":
@@ -745,10 +859,11 @@ def make_handler(config: ConfigStore, approvals: ApprovalQueue):
 def main():
     host = os.environ.get("DD_AGENT_HOST", DEFAULT_HOST)
     port = int(os.environ.get("DD_AGENT_PORT", str(DEFAULT_PORT)))
+    token = load_or_create_token(TOKEN_PATH)
     config = ConfigStore(CONFIG_PATH)
     approvals = ApprovalQueue()
-    server = AgentHTTPServer((host, port), make_handler(config, approvals))
-    sys.stderr.write(f"[dd_agentd] listening on http://{host}:{port} (ws://{host}:{port}/ws)\n")
+    server = AgentHTTPServer((host, port), make_handler(config, approvals, token))
+    sys.stderr.write(f"[dd_agentd] listening on http://{host}:{port} (bearer auth enabled)\n")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

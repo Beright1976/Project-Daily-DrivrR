@@ -121,7 +121,11 @@ public class MainActivity extends Activity {
                 } else if ("__TOGGLE_HR__".equals(pkg)) {
                     boolean next = !coprocClient.getLatest().hrEnabled;
                     coprocClient.setSensor("hr", next);
-                    Toast.makeText(MainActivity.this, "HR PPG " + (next ? "ON" : "OFF"), Toast.LENGTH_SHORT).show();
+                    Toast.makeText(MainActivity.this, "HR PPG " + (next ? "ON (wear wrist 15s)" : "OFF"), Toast.LENGTH_SHORT).show();
+                } else if ("__TOGGLE_SPO2__".equals(pkg)) {
+                    boolean next = !coprocClient.getLatest().spo2Enabled;
+                    coprocClient.setSensor("spo2", next);
+                    Toast.makeText(MainActivity.this, "SpO2 " + (next ? "ON (hold still 20s)" : "OFF"), Toast.LENGTH_SHORT).show();
                 } else {
                     Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
                     if (launch != null) {

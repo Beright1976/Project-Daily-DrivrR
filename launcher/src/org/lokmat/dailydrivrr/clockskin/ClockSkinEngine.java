@@ -281,6 +281,11 @@ public class ClockSkinEngine {
             if (viewH > 0 && viewW > 0) {
                 float ny = touchY / (float) viewH;
                 float nx = touchX / (float) viewW;
+                if (ny >= 0.54f && ny <= 0.74f) {
+                    if (nx < 0.35f) return "__TOGGLE_HR__";
+                    if (nx < 0.66f) return "__TOGGLE_SPO2__";
+                    return "__OPEN_SHADE__";
+                }
                 if (ny >= 0.76f && ny <= 0.90f) {
                     return "__OPEN_AI__"; // Big orange AI status pill
                 }
@@ -531,10 +536,17 @@ public class ClockSkinEngine {
         int hr = tel != null ? (tel.liveHrBpm > 0 ? tel.liveHrBpm : tel.lastHrBpm) : 0;
         int spo2 = tel != null ? (tel.liveSpo2Pct > 0 ? tel.liveSpo2Pct : tel.lastSpo2Pct) : 0;
         int steps = tel != null ? tel.steps : 0;
+        boolean hrOn = tel != null && tel.hrEnabled;
+        boolean spo2On = tel != null && tel.spo2Enabled;
 
-        drawComplicationCard(c, pad, cardTop, pad + cardW, cardBot, "HR", hr > 0 ? String.valueOf(hr) : "--", "BPM", 0xFFFB7185);
-        drawComplicationCard(c, pad + cardW + gap, cardTop, pad + cardW * 2 + gap, cardBot, "SpO2", spo2 > 0 ? spo2 + "%" : "--", "O2", 0xFF38BDF8);
-        drawComplicationCard(c, pad + (cardW + gap) * 2, cardTop, w - pad, cardBot, "STEPS", String.valueOf(steps), "TODAY", 0xFF34D399);
+        drawComplicationCard(c, pad, cardTop, pad + cardW, cardBot,
+                hrOn ? "● HR" : "HR", hr > 0 ? String.valueOf(hr) : (hrOn ? "..." : "--"),
+                hrOn ? (tel.onWrist ? "LOCK" : "SCAN") : "BPM", 0xFFFB7185, hrOn);
+        drawComplicationCard(c, pad + cardW + gap, cardTop, pad + cardW * 2 + gap, cardBot,
+                spo2On ? "● SpO2" : "SpO2", spo2 > 0 ? spo2 + "%" : (spo2On ? "..." : "--"),
+                spo2On ? (tel.onWrist ? "LOCK" : "SCAN") : "O2", 0xFF38BDF8, spo2On);
+        drawComplicationCard(c, pad + (cardW + gap) * 2, cardTop, w - pad, cardBot,
+                "STEPS", String.valueOf(steps), "TODAY", 0xFF34D399, false);
 
         // Bottom R1 AI + Swipe Navigation Hints
         float pillTop = h * 0.78f;
@@ -588,10 +600,17 @@ public class ClockSkinEngine {
     }
 
     private void drawComplicationCard(Canvas c, float l, float t, float r, float b,
-                                      String label, String val, String unit, int accent) {
+                                      String label, String val, String unit, int accent, boolean active) {
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(0xFF121822);
+        paint.setColor(active ? 0xFF1D1720 : 0xFF121822);
         c.drawRoundRect(new RectF(l, t, r, b), 18, 18, paint);
+        if (active) {
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(2.5f);
+            paint.setColor(accent);
+            c.drawRoundRect(new RectF(l, t, r, b), 18, 18, paint);
+            paint.setStyle(Paint.Style.FILL);
+        }
 
         float cx = (l + r) * 0.5f;
         paint.setTextAlign(Paint.Align.CENTER);

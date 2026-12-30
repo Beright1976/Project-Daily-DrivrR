@@ -103,6 +103,7 @@ int par2802_power_sysfs(const char *cmd) {
 int par2802_init(par2802_ctx_t *ctx) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->i2c_fd = -1;
+    ctx->i2c_addr = PAR2802_I2C_ADDR_DEF;
     ctx->gpio_out_fd = -1;
     ctx->irq_wake_fd = -1;
     ctx->irq_event_fd = -1;
@@ -122,12 +123,12 @@ int par2802_init(par2802_ctx_t *ctx) {
         return err;
     }
 
-    /* Request GPIO 10 (VDD18, default 0) and GPIO 4 (WAKE active-LOW, default 1 = sleep) */
+    /* Request GPIO 10 (VDD18, default 1 = preserve powered rail) and GPIO 4 (WAKE active-LOW, default 1 = sleep) */
     struct gpiohandle_request hreq;
     memset(&hreq, 0, sizeof(hreq));
     hreq.lineoffsets[0] = PAR2802_GPIO_VDD18;
     hreq.lineoffsets[1] = PAR2802_GPIO_WAKE;
-    hreq.default_values[0] = 0;
+    hreq.default_values[0] = 1;
     hreq.default_values[1] = 1;
     hreq.flags = GPIOHANDLE_REQUEST_OUTPUT;
     hreq.lines = 2;
@@ -189,15 +190,15 @@ int par2802_set_gpios(par2802_ctx_t *ctx, uint8_t vdd18_val, uint8_t wake_val) {
     return 0;
 }
 
-static int raw_i2c_read(int fd, uint8_t reg, uint8_t *buf, size_t len) {
+static int raw_i2c_read_addr(int fd, uint8_t addr, uint8_t reg, uint8_t *buf, size_t len) {
     struct i2c_msg msgs[2];
     struct i2c_rdwr_ioctl_data rdwr;
-    msgs[0].addr = PAR2802_I2C_ADDR;
+    msgs[0].addr = addr;
     msgs[0].flags = 0;
     msgs[0].len = 1;
     msgs[0].buf = &reg;
 
-    msgs[1].addr = PAR2802_I2C_ADDR;
+    msgs[1].addr = addr;
     msgs[1].flags = I2C_M_RD;
     msgs[1].len = (uint16_t)len;
     msgs[1].buf = buf;
@@ -207,17 +208,34 @@ static int raw_i2c_read(int fd, uint8_t reg, uint8_t *buf, size_t len) {
     return (ioctl(fd, I2C_RDWR, &rdwr) < 0) ? -errno : 0;
 }
 
-static int raw_i2c_write(int fd, uint8_t reg, const uint8_t *buf, size_t len) {
-    uint8_t tmp[256];
-    if (len + 1 > sizeof(tmp)) return -EINVAL;
-    tmp[0] = reg;
-    if (len > 0) memcpy(&tmp[1], buf, len);
+static int par2802_pinctrl_sysfs(const char *cmd) {
+    int fd = open(PAR2802_PINCTRL_SYSFS, O_WRONLY);
+    if (fd < 0) return -errno;
+    ssize_t w = write(fd, cmd, strlen(cmd));
+    int saved = errno;
+    close(fd);
+    return (w < 0) ? -saved : 0;
+}
+
+static int raw_i2c_write_addr(int fd, uint8_t addr, uint8_t reg, const uint8_t *buf, size_t len) {
+    /*
+     * Verified from stock decompiled wiite_corp_i2c_write (0xFFFFFF8008940840):
+     * Every write packet carries a 4-byte header:
+     *   [0x00, (reg == 0x0E ? 0x02 : 0x01), reg, (uint8_t)len, payload...]
+     */
+    uint8_t tmp[260];
+    if (len + 4 > sizeof(tmp)) return -EINVAL;
+    tmp[0] = 0x00;
+    tmp[1] = (reg == REG_INT_STATUS) ? 0x02 : 0x01;
+    tmp[2] = reg;
+    tmp[3] = (uint8_t)len;
+    if (len > 0) memcpy(&tmp[4], buf, len);
 
     struct i2c_msg msg;
     struct i2c_rdwr_ioctl_data rdwr;
-    msg.addr = PAR2802_I2C_ADDR;
+    msg.addr = addr;
     msg.flags = 0;
-    msg.len = (uint16_t)(len + 1);
+    msg.len = (uint16_t)(len + 4);
     msg.buf = tmp;
 
     rdwr.msgs = &msg;
@@ -229,17 +247,18 @@ static int coproc_xfer_locked(par2802_ctx_t *ctx, uint8_t reg,
                               uint8_t *buf, size_t len, bool is_write, bool keep_awake) {
     if (ctx->i2c_fd < 0 || ctx->gpio_out_fd < 0) return -ENODEV;
 
-    /* Drive VDD18=1, WAKE=0 (active-LOW wake) */
+    /* Drive VDD18=1, WAKE=0 (active-LOW wake); full 50 ms pix_delay only when waking from sleep */
+    bool was_awake = ctx->keep_awake;
     int rc = par2802_set_gpios(ctx, 1, 0);
     if (rc < 0) return rc;
-    usleep(3000); /* 3 ms wake settle */
+    usleep(was_awake ? 2000 : 50000);
 
     rc = -EIO;
     for (int retry = 0; retry < 3; retry++) {
-        rc = is_write ? raw_i2c_write(ctx->i2c_fd, reg, buf, len)
-                      : raw_i2c_read(ctx->i2c_fd, reg, buf, len);
+        rc = is_write ? raw_i2c_write_addr(ctx->i2c_fd, ctx->i2c_addr, reg, buf, len)
+                      : raw_i2c_read_addr(ctx->i2c_fd, ctx->i2c_addr, reg, buf, len);
         if (rc == 0) break;
-        usleep(2000);
+        usleep(10000);
     }
 
     ctx->keep_awake = keep_awake;
@@ -264,41 +283,121 @@ int par2802_write_reg(par2802_ctx_t *ctx, uint8_t reg, const uint8_t *buf, size_
 }
 
 int par2802_cold_boot(par2802_ctx_t *ctx, uint16_t *out_fw_ver) {
-    /* 1. Ensure GPIO 4 = HIGH (sleep), GPIO 10 = LOW before rail cycle */
+    /*
+     * Exact factory wiite_corp_i2c_probe power-on sequence (decompiled.c L1790148-1790173):
+     *   1. GPIO 4 = HIGH (sleep), GPIO 10 = LOW, wait 5 ms
+     *   2. ldo_vmch OFF (pinctrl -> gpio), wait 2000 ms
+     *   3. ldo_vmch ON (3.3 V), wait 2000 ms
+     *   4. GPIO 10 = HIGH (VDD18 ON), pinctrl -> af, wait 3000 ms
+     *   5. Read reg[0x03] (with GPIO 4 LOW + 50 ms pix_delay), up to 5 attempts, expecting 0x70 ('p')
+     */
     par2802_set_gpios(ctx, 0, 1);
+    usleep(5000);
 
-    /* 2. Power-cycle 3.3V ldo_vmch via clean kernel bridge if present */
-    int prc = par2802_power_sysfs("cycle");
+    int prc = par2802_power_sysfs("0");
     if (prc < 0 && prc != -ENOENT) {
         return prc;
     }
+    if (prc == 0) {
+        usleep(2000000); /* 2000 ms factory discharge delay */
+        prc = par2802_power_sysfs("1");
+        if (prc < 0) return prc;
+        /* Keep pinmux in gpio until VDD18 is raised, matching factory sequence */
+        par2802_pinctrl_sysfs("gpio");
+        usleep(2000000); /* 2000 ms factory post-rail-enable settle */
+    }
 
-    /* 3. Drive GPIO 10 = HIGH (enable VDD18), keep GPIO 4 = HIGH */
-    int rc = par2802_set_gpios(ctx, 1, 1);
+    int rc = par2802_set_gpios(ctx, 1, 1); /* VDD18=1, WAKE=1 */
+    if (rc < 0) return rc;
+    par2802_pinctrl_sysfs("af");
+
+    usleep(3000000); /* 3000 ms factory Cortex-M0 boot settle */
+
+    /* Probe candidate 7-bit addresses (0x60 = factory 0xe0<<1 wire 0xc0; fallback 0x50, 0x70) */
+    const uint8_t candidates[] = { 0x60, 0x50, 0x70 };
+    uint8_t chip_id = 0;
+    rc = -ENODEV;
+    for (size_t i = 0; i < sizeof(candidates); i++) {
+        ctx->i2c_addr = candidates[i];
+        for (int attempt = 0; attempt < 5; attempt++) {
+            int trc = par2802_read_reg(ctx, REG_CHIP_ID, &chip_id, 1, false);
+            if (trc == 0 && chip_id == PAR2802_CHIP_MAGIC) {
+                rc = 0;
+                break;
+            }
+            if (trc < 0) rc = trc;
+            if (attempt == 0 && trc == -EREMOTEIO && i > 0) {
+                /* Don't waste 5x retries on secondary fallback addresses unless first responds */
+                break;
+            }
+            usleep(50000);
+        }
+        if (rc == 0) break;
+    }
     if (rc < 0) return rc;
 
-    /* 4. Wait 45 ms for PAR2802QN Cortex-M0 Reset_Handler -> app_twis_confing */
-    usleep(45000);
-
-    /* 5. Verify handshake reg[0x01..0x03] == [fw_lo, fw_hi, 0x70] */
     uint8_t hdr[3] = {0};
-    rc = par2802_read_reg(ctx, REG_FW_VERSION, hdr, 3, false);
-    if (rc < 0) return rc;
-    if (hdr[2] != PAR2802_CHIP_MAGIC) return -ENODEV;
-
-    if (out_fw_ver) {
+    if (par2802_read_reg(ctx, REG_FW_VERSION, hdr, 3, false) == 0 && out_fw_ver) {
         *out_fw_ver = (uint16_t)(hdr[0] | ((uint16_t)hdr[1] << 8));
     }
 
-    /* 6. Clear stale boot IRQs */
+    /* Clear stale boot IRQs via 4-byte framed write (type 0x02 for reg 0x0E) */
     uint8_t zeros[4] = {0, 0, 0, 0};
     par2802_write_reg(ctx, REG_INT_STATUS, zeros, 4, false);
 
-    /* 7. Snapshot initial config registers */
+    /* Snapshot initial config registers */
     if (par2802_read_reg(ctx, REG_CONFIG, ctx->cached_cfg, 4, false) == 0) {
         ctx->has_cached_cfg = true;
     }
     return 0;
+}
+
+int par2802_scan_bus(par2802_ctx_t *ctx, int settle_ms) {
+    par2802_set_gpios(ctx, 0, 1);
+    usleep(5000);
+    if (par2802_power_sysfs("0") == 0) {
+        usleep(2000000);
+        par2802_power_sysfs("1");
+        par2802_pinctrl_sysfs("gpio");
+        usleep(2000000);
+    }
+    par2802_set_gpios(ctx, 1, 1);
+    par2802_pinctrl_sysfs("af");
+    int boot_ms = (settle_ms > 0) ? settle_ms : 3000;
+    usleep((useconds_t)boot_ms * 1000u);
+
+    /* Pull WAKE LOW and wait factory pix_delay (50 ms) */
+    par2802_set_gpios(ctx, 1, 0);
+    usleep(50000);
+
+    printf("Scanning /dev/i2c-4 (factory 2s/2s/%dms boot, VDD18=1, WAKE=0 + 50ms pix_delay)...\n", boot_ms);
+    int found = 0;
+    for (uint8_t addr = 0x03; addr <= 0x77; addr++) {
+        uint8_t hdr[3] = {0};
+        if (raw_i2c_read_addr(ctx->i2c_fd, addr, REG_FW_VERSION, hdr, 3) == 0) {
+            uint16_t fw = (uint16_t)(hdr[0] | ((uint16_t)hdr[1] << 8));
+            printf("  FOUND addr=0x%02x  reg[0x01..0x03]=%02x %02x %02x (fw=%u, chip_id=0x%02x)\n",
+                   addr, hdr[0], hdr[1], hdr[2], fw, hdr[2]);
+            found++;
+        }
+    }
+    if (found == 0) {
+        /* Also test opposite GPIO 4 polarity (1) and GPIO 10=0 just in case! */
+        printf("  No ACK with GPIO10=1,GPIO4=0. Testing GPIO10=1,GPIO4=1...\n");
+        par2802_set_gpios(ctx, 1, 1);
+        usleep(50000);
+        for (uint8_t addr = 0x03; addr <= 0x77; addr++) {
+            uint8_t hdr[3] = {0};
+            if (raw_i2c_read_addr(ctx->i2c_fd, addr, REG_FW_VERSION, hdr, 3) == 0) {
+                printf("  FOUND(GPIO4=1) addr=0x%02x  reg[0x01..0x03]=%02x %02x %02x\n",
+                       addr, hdr[0], hdr[1], hdr[2]);
+                found++;
+            }
+        }
+    }
+    par2802_set_gpios(ctx, 1, 1);
+    printf("Total responding devices on /dev/i2c-4: %d\n", found);
+    return found > 0 ? 0 : -ENODEV;
 }
 
 int par2802_read_clear_irqs(par2802_ctx_t *ctx, uint8_t int_status[4]) {
@@ -368,23 +467,36 @@ static int16_t read_i16_le(const uint8_t *p) {
 
 int par2802_read_telemetry(par2802_ctx_t *ctx, par2802_telemetry_t *out) {
     memset(out, 0, sizeof(*out));
+    bool final_keep = ctx->keep_awake;
     uint8_t id_mac[9] = {0};
-    int rc = par2802_read_reg(ctx, REG_FW_VERSION, id_mac, 9, false);
-    if (rc < 0) return rc;
+    int rc = par2802_read_reg(ctx, REG_FW_VERSION, id_mac, 9, true);
+    if (rc < 0) {
+        if (!final_keep) {
+            ctx->keep_awake = false;
+            par2802_set_gpios(ctx, 1, 1);
+        }
+        return rc;
+    }
 
     out->fw_version = (uint16_t)(id_mac[0] | ((uint16_t)id_mac[1] << 8));
     out->chip_id = id_mac[2];
-    if (out->chip_id != PAR2802_CHIP_MAGIC) return -ENODEV;
+    if (out->chip_id != PAR2802_CHIP_MAGIC) {
+        if (!final_keep) {
+            ctx->keep_awake = false;
+            par2802_set_gpios(ctx, 1, 1);
+        }
+        return -ENODEV;
+    }
     memcpy(out->ble_mac, &id_mac[3], 6);
 
     uint8_t status_cfg[5] = {0};
-    if (par2802_read_reg(ctx, REG_SYS_STATUS, status_cfg, 5, false) == 0) {
+    if (par2802_read_reg(ctx, REG_SYS_STATUS, status_cfg, 5, true) == 0) {
         out->ble_connected = (status_cfg[0] & 0x20u) != 0;
         memcpy(out->config, &status_cfg[1], 4);
     }
 
     uint8_t health[11] = {0}; /* 0x1D .. 0x27 */
-    if (par2802_read_reg(ctx, REG_LIVE_HR_BPM, health, 11, false) == 0) {
+    if (par2802_read_reg(ctx, REG_LIVE_HR_BPM, health, 11, true) == 0) {
         out->live_hr_bpm = health[0];
         out->wear_status = health[1];
         out->last_hr_bpm = health[2];
@@ -395,7 +507,7 @@ int par2802_read_telemetry(par2802_ctx_t *ctx, par2802_telemetry_t *out) {
     }
 
     uint8_t motion[18] = {0}; /* 0x34 .. 0x45 */
-    if (par2802_read_reg(ctx, REG_STEP_SUMMARY, motion, 18, false) == 0) {
+    if (par2802_read_reg(ctx, REG_STEP_SUMMARY, motion, 18, true) == 0) {
         out->steps = read_u32_le(&motion[0]);
         out->distance = read_u32_le(&motion[4]);
         out->calories = read_u32_le(&motion[8]);
@@ -404,7 +516,7 @@ int par2802_read_telemetry(par2802_ctx_t *ctx, par2802_telemetry_t *out) {
         out->accel_z = read_i16_le(&motion[16]);
     }
 
-    par2802_read_reg(ctx, REG_SYS_MODE, &out->sys_mode, 1, false);
+    par2802_read_reg(ctx, REG_SYS_MODE, &out->sys_mode, 1, final_keep);
     out->hardware_ready = true;
     return 0;
 }

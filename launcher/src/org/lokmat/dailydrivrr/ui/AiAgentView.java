@@ -2,8 +2,10 @@ package org.lokmat.dailydrivrr.ui;
 
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.speech.tts.TextToSpeech;
 import android.text.InputType;
 import android.view.Gravity;
@@ -20,14 +22,8 @@ import org.lokmat.dailydrivrr.ai.AgentBridge;
 import java.util.Locale;
 
 /**
- * Swipe-Left Rabbit R1-Inspired AI Agent Interface (480x640 optimized).
- *
- * Features:
- *  - Large Signal-Orange Push-to-Talk Voice Trigger + Text Input
- *  - One-tap Camera Vision capture (multimodal LLM query)
- *  - Pluggable Provider Switcher (NVIDIA NIM Free, ChatGPT, Gemini, Claude API,
- *    Local LLM, Claude Code CLI, Codex CLI, Gemini CLI via dd_agentd)
- *  - In-watch API Key & KSU Policy Tier Settings
+ * Swipe-Left Rabbit R1-Inspired Full-Access AI Agent Interface (480x640 optimized).
+ * Runs 100% natively inside DailyDrivrR-Launcher (zero chroot or Python daemon required).
  */
 public class AiAgentView extends LinearLayout {
 
@@ -63,6 +59,8 @@ public class AiAgentView extends LinearLayout {
         setBackgroundColor(0xFF07080B);
         setPadding(14, 12, 14, 12);
 
+        agent.setApprovalHandler((tool, summary, decision) -> showApprovalDialog(tool, summary, decision));
+
         tts = new TextToSpeech(ctx, status -> {
             if (status == TextToSpeech.SUCCESS) {
                 tts.setLanguage(Locale.US);
@@ -70,7 +68,7 @@ public class AiAgentView extends LinearLayout {
             }
         });
 
-        // Header Bar: KEYS | PROVIDER SWITCHER | HOME → (AI is on the left, Home is to the right)
+        // Header Bar: KEYS | PROVIDER SWITCHER | HOME →
         LinearLayout top = new LinearLayout(ctx);
         top.setOrientation(HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
@@ -91,7 +89,7 @@ public class AiAgentView extends LinearLayout {
         top.addView(homeBtn);
         addView(top);
 
-        // Status LED Bar (dd_agentd / KSU / Kali / Policy Tier)
+        // Status LED Bar (KEY / KSU / MCU / Policy Tier — tap to cycle KSU tier)
         statusPill = new TextView(ctx);
         statusPill.setTypeface(Typeface.MONOSPACE);
         statusPill.setTextSize(10.5f);
@@ -114,8 +112,10 @@ public class AiAgentView extends LinearLayout {
         addView(transcriptScroll);
 
         appendBubble("SYSTEM",
-                "R1 Agent Ready. Tap ● TALK, 📷 VISION, or type a command.\n"
-                + "Tip: Tap provider above to switch NVIDIA NIM / ChatGPT / Gemini / Claude / Local LLM / Chroot CLI. Prefix '/su <cmd>' for direct KSU root.",
+                "Daily DrivrR AI built right into Launcher (zero chroot).\n"
+                + "• Tap ⚙ KEYS for Gemini (API Key AIza... or OAuth ya29...) or NVIDIA NIM.\n"
+                + "• Tap status bar above to switch access tier (CONFIRM_ROOT / KSU_UNRESTRICTED).\n"
+                + "• Ask naturally to control sensors, apps, settings, or run '/su <cmd>'.",
                 0xFF111827, 0xFF94A3B8);
 
         // Text Input + Vision + Send Row
@@ -185,7 +185,7 @@ public class AiAgentView extends LinearLayout {
 
     public void attachVisionImage(String base64Jpeg) {
         this.pendingImageB64 = base64Jpeg;
-        appendBubble("VISION", "📷 Frame captured (" + (base64Jpeg.length() / 1024) + " KB). Ask what you want analyzed, or tapping SEND uses default prompt.", 0xFF172554, 0xFF93C5FD);
+        appendBubble("VISION", "📷 Frame captured (" + (base64Jpeg.length() / 1024) + " KB). Tap SEND to analyze.", 0xFF172554, 0xFF93C5FD);
         if (inputField.getText().toString().trim().isEmpty()) {
             inputField.setText("Describe what you see in this photo.");
         }
@@ -208,7 +208,7 @@ public class AiAgentView extends LinearLayout {
             for (String toolLog : reply.toolLogs) {
                 appendBubble("TOOL", toolLog, 0xFF1A1F2B, 0xFFFDE68A);
             }
-            String tag = reply.provider.toUpperCase(Locale.US) + (reply.viaDaemon ? " · R1D" : " · DIRECT");
+            String tag = reply.provider.toUpperCase(Locale.US) + " · BUILT-IN";
             appendBubble(tag, reply.text, 0xFF14110F, 0xFFF8FAFC);
             if (ttsEnabled && ttsReady && reply.text != null && !reply.text.isEmpty()) {
                 String spoken = reply.text.length() > 300 ? reply.text.substring(0, 300) : reply.text;
@@ -219,19 +219,35 @@ public class AiAgentView extends LinearLayout {
 
     public void refreshStatus() {
         providerBtn.setText(agent.getActiveProviderLabel() + " ▾");
-        agent.checkStatus((daemonOnline, hasKsu, hasKali) -> {
-            String s = (daemonOnline ? "● R1D:7171" : "○ DIRECT")
-                    + " | " + (hasKsu ? "KSU:OK" : "NO-ROOT")
-                    + " | " + (hasKali ? "KALI:OK" : "CLEAN")
-                    + " | TIER:" + agent.getPolicyTier().toUpperCase(Locale.US);
+        agent.checkStatus((hasKey, hasKsu, mcuReady) -> {
+            String s = (hasKey ? "● KEY:OK" : "○ NO-KEY")
+                    + " | " + (hasKsu ? "KSU:ROOT" : "NO-ROOT")
+                    + " | " + (mcuReady ? "MCU:OK" : "MCU:STD")
+                    + " | " + agent.getPolicyTier().toUpperCase(Locale.US);
             statusPill.setText(s);
-            statusPill.setTextColor(daemonOnline ? 0xFF34D399 : 0xFF94A3B8);
+            statusPill.setTextColor(hasKey && hasKsu ? 0xFF34D399 : (hasKey ? 0xFF38BDF8 : 0xFFF59E0B));
         });
+    }
+
+    private void showApprovalDialog(String tool, String argsSummary, AgentBridge.ApprovalDecision decision) {
+        new AlertDialog.Builder(ctx)
+                .setTitle("Approve KSU Root Action?")
+                .setMessage("Tool: " + tool + "\n\nCommand:\n" + argsSummary)
+                .setCancelable(false)
+                .setPositiveButton("APPROVE", (d, w) -> {
+                    appendBubble("APPROVED", tool + ": " + argsSummary, 0xFF064E3B, 0xFF6EE7B7);
+                    decision.decide(true);
+                })
+                .setNegativeButton("DENY", (d, w) -> {
+                    appendBubble("DENIED", tool + ": " + argsSummary, 0xFF450A0A, 0xFFFCA5A5);
+                    decision.decide(false);
+                })
+                .show();
     }
 
     private void showProviderPicker() {
         new AlertDialog.Builder(ctx)
-                .setTitle("Select AI Backend / Agent")
+                .setTitle("Select Built-In AI Provider")
                 .setItems(AgentBridge.PROVIDER_LABELS, (d, which) -> {
                     agent.setActiveProvider(AgentBridge.PROVIDERS[which]);
                     refreshStatus();
@@ -247,13 +263,31 @@ public class AiAgentView extends LinearLayout {
         box.setPadding(24, 16, 24, 8);
 
         TextView lblKey = new TextView(ctx);
-        lblKey.setText("API Key (" + agent.getActiveProviderLabel() + "):");
+        if ("gemini".equals(prov)) {
+            lblKey.setText("Gemini API Key (AIza...) OR Google OAuth Token (ya29...):");
+        } else {
+            lblKey.setText("API Key (" + agent.getActiveProviderLabel() + "):");
+        }
         box.addView(lblKey);
 
         EditText etKey = new EditText(ctx);
         etKey.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         etKey.setText(agent.getApiKey(prov));
         box.addView(etKey);
+
+        if ("gemini".equals(prov) || "nvidia_nim".equals(prov)) {
+            Button getBtn = new Button(ctx);
+            getBtn.setText("gemini".equals(prov) ? "🌐 OPEN GOOGLE AI STUDIO (FREE KEY)" : "🌐 OPEN NVIDIA BUILD (FREE KEY)");
+            getBtn.setOnClickListener(v -> {
+                String u = "gemini".equals(prov)
+                        ? "https://aistudio.google.com/apikey"
+                        : "https://build.nvidia.com/";
+                try {
+                    ctx.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(u)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                } catch (Exception ignored) {}
+            });
+            box.addView(getBtn);
+        }
 
         TextView lblModel = new TextView(ctx);
         lblModel.setText("Model ID:");
@@ -281,6 +315,7 @@ public class AiAgentView extends LinearLayout {
                     if ("local_llm".equals(prov)) agent.setLocalBaseUrl(etUrl.getText().toString());
                     Toast.makeText(ctx, "Saved " + agent.getActiveProviderLabel(), Toast.LENGTH_SHORT).show();
                     refreshStatus();
+                    if (callback != null) callback.onProviderOrPolicyChanged();
                 })
                 .setNeutralButton("CLEAR CHAT", (d, w) -> {
                     agent.clearHistory();

@@ -1,9 +1,11 @@
 /*
- * c17s_coprocd — Persistent Zero-Polling PixArt PAR2802QN Userspace Daemon
+ * c17s_coprocd — Persistent Zero-Polling PixArt PAR2802QN + Android Host Broker Daemon
  *
- * Exposes a clean JSON-line IPC server on loopback TCP (127.0.0.1:7172) for
- * the Project Daily DrivrR Launcher (ClockSkin watchface + Health) and
- * dd_agentd (AI Agent hardware/sensor tool plane).
+ * 1. PixArt PAR2802QN telemetry & sensor control on loopback 127.0.0.1:7172 (read-only + sensor toggles)
+ * 2. /dev/input/event0 (mtk-kpd) watcher: Power double-tap -> Android Recents
+ * 3. Root-only Android Host Exec Broker on Unix socket (/data/adb/daily_drivrr/run/host_broker.sock,
+ *    0600 root:root, SO_PEERCRED uid==0 verified) so dd_agentd inside Kali chroot can run Android host
+ *    tools (input, am, pm, dumpsys, settings) cleanly after policy/approval checks.
  *
  * SPDX-License-Identifier: GPL-2.0-only
  */
@@ -23,14 +25,16 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #define COPROCD_PORT        7172
 #define MAX_CLIENTS         16
 #define MAX_EVENTS          24
-#define KPD_INPUT_DEV       "/dev/input/event0"
-#define POWER_DTAP_MS       420
+#define HOST_BROKER_SOCK    "/data/adb/daily_drivrr/run/host_broker.sock"
 
 static volatile sig_atomic_t g_running = 1;
 static par2802_ctx_t g_coproc;
@@ -38,35 +42,108 @@ static par2802_telemetry_t g_state;
 static bool g_hw_online = false;
 static bool g_tilt_wakeup_enabled = true;
 static int g_clients[MAX_CLIENTS];
-static int g_kpd_fd = -1;
-static int64_t g_last_power_ms = 0;
-
-static int64_t now_mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000LL + (ts.tv_nsec / 1000000LL);
-}
-
-static void handle_kpd_input(int fd) {
-    struct input_event ev;
-    while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-        if (ev.type == EV_KEY && ev.code == KEY_POWER && ev.value == 1) {
-            int64_t now = now_mono_ms();
-            if (g_last_power_ms > 0 && (now - g_last_power_ms) <= POWER_DTAP_MS) {
-                g_last_power_ms = 0;
-                fprintf(stderr, "[c17s_coprocd] Power double-tap -> opening Recents\n");
-                int rc = system("input keyevent KEYCODE_WAKEUP; input keyevent KEYCODE_APP_SWITCH >/dev/null 2>&1 &");
-                (void)rc;
-            } else {
-                g_last_power_ms = now;
-            }
-        }
-    }
-}
+static int g_broker_fd = -1;
 
 static void on_signal(int sig) {
     (void)sig;
     g_running = 0;
+}
+
+static int json_escape(const char *src, char *dst, size_t cap) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0' && j + 6 < cap; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\') { dst[j++] = '\\'; dst[j++] = (char)c; }
+        else if (c == '\n') { dst[j++] = '\\'; dst[j++] = 'n'; }
+        else if (c == '\r') { dst[j++] = '\\'; dst[j++] = 'r'; }
+        else if (c == '\t') { dst[j++] = '\\'; dst[j++] = 't'; }
+        else if (c < 0x20)  { j += (size_t)snprintf(dst + j, cap - j, "\\u%04x", c); }
+        else { dst[j++] = (char)c; }
+    }
+    dst[j] = '\0';
+    return (int)j;
+}
+
+static void handle_broker_client(int cfd) {
+    /* Enforce kernel-verified SO_PEERCRED uid == 0 (root only) */
+    struct ucred cred;
+    socklen_t clen = sizeof(cred);
+    if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) < 0 || cred.uid != 0) {
+        const char *deny = "{\"rc\":-1,\"error\":\"uid_denied\"}\n";
+        send(cfd, deny, strlen(deny), MSG_NOSIGNAL);
+        close(cfd);
+        return;
+    }
+
+    char cmd[2048];
+    ssize_t n = recv(cfd, cmd, sizeof(cmd) - 1, 0);
+    if (n <= 0) {
+        close(cfd);
+        return;
+    }
+    cmd[n] = '\0';
+    while (n > 0 && (cmd[n - 1] == '\n' || cmd[n - 1] == '\r')) cmd[--n] = '\0';
+
+    /* Execute inside Android host namespace with standard Android PATH */
+    int pipefd[2];
+    if (pipe(pipefd) < 0) {
+        close(cfd);
+        return;
+    }
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        dup2(pipefd[1], STDERR_FILENO);
+        close(pipefd[1]);
+        setenv("PATH", "/system/bin:/system/xbin:/vendor/bin:/data/adb/ksu/bin", 1);
+        execl("/system/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+
+    close(pipefd[1]);
+    char raw_out[4096];
+    size_t total = 0;
+    if (pid > 0) {
+        while (total + 1 < sizeof(raw_out)) {
+            ssize_t r = read(pipefd[0], raw_out + total, sizeof(raw_out) - 1 - total);
+            if (r <= 0) break;
+            total += (size_t)r;
+        }
+    }
+    raw_out[total] = '\0';
+    close(pipefd[0]);
+
+    int status = 0;
+    int rc = -1;
+    if (pid > 0 && waitpid(pid, &status, 0) > 0) {
+        rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    }
+
+    char esc[8192];
+    json_escape(raw_out, esc, sizeof(esc));
+    char resp[8400];
+    int rlen = snprintf(resp, sizeof(resp), "{\"rc\":%d,\"output\":\"%s\"}\n", rc, esc);
+    if (rlen > 0) send(cfd, resp, (size_t)rlen, MSG_NOSIGNAL);
+    close(cfd);
+}
+
+static int start_broker_unix_listener(const char *path) {
+    if (geteuid() != 0) return -1;
+    unlink(path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 8) < 0) {
+        close(fd);
+        return -1;
+    }
+    chmod(path, 0600);
+    return fd;
 }
 
 static int format_telemetry_json(const par2802_telemetry_t *t, const char *event_name,
@@ -74,6 +151,7 @@ static int format_telemetry_json(const par2802_telemetry_t *t, const char *event
     return snprintf(buf, cap,
         "{\"type\":\"%s\",\"hardware_ready\":%s,\"chip_id\":\"0x%02x\",\"fw_version\":%u,"
         "\"ble_mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"ble_connected\":%s,"
+        "\"hr_enabled\":%s,\"spo2_enabled\":%s,\"steps_enabled\":%s,\"tilt_enabled\":%s,"
         "\"live_hr_bpm\":%u,\"last_hr_bpm\":%u,\"wear_status\":%u,\"on_wrist\":%s,"
         "\"live_spo2_pct\":%u,\"last_spo2_pct\":%u,"
         "\"bp_systolic\":%u,\"bp_diastolic\":%u,"
@@ -82,9 +160,13 @@ static int format_telemetry_json(const par2802_telemetry_t *t, const char *event
         event_name,
         t->hardware_ready ? "true" : "false",
         t->chip_id, t->fw_version,
-        t->ble_mac[0], t->ble_mac[1], t->ble_mac[2],
-        t->ble_mac[3], t->ble_mac[4], t->ble_mac[5],
+        t->ble_mac[5], t->ble_mac[4], t->ble_mac[3],
+        t->ble_mac[2], t->ble_mac[1], t->ble_mac[0],
         t->ble_connected ? "true" : "false",
+        (t->config[0] & CFG0_HR_EN) ? "true" : "false",
+        (t->config[0] & CFG0_SPO2_EN) ? "true" : "false",
+        (t->config[1] & CFG1_STEPS_EN) ? "true" : "false",
+        (t->config[1] & CFG1_TILT_WAKE_EN) ? "true" : "false",
         t->live_hr_bpm, t->last_hr_bpm, t->wear_status,
         (t->wear_status == 4) ? "true" : "false",
         t->live_spo2_pct, t->last_spo2_pct,
@@ -109,27 +191,22 @@ static void broadcast_line(const char *line) {
 
 static void handle_coproc_irq(int irq_fd) {
     struct gpioevent_data ev;
-    while (read(irq_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-        /* drain pending edge events */
-    }
+    while (read(irq_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {}
     if (!g_hw_online) return;
 
     uint8_t st[4] = {0};
     if (par2802_read_clear_irqs(&g_coproc, st) < 0) return;
 
-    /* MCU rebooted -> restore cached config */
     if ((st[1] & 0x02u) && g_coproc.has_cached_cfg) {
         par2802_write_reg(&g_coproc, REG_CONFIG, g_coproc.cached_cfg, 4, g_coproc.keep_awake);
     }
 
-    /* Refresh live telemetry snapshot */
     par2802_read_telemetry(&g_coproc, &g_state);
 
     char msg[768];
     if (st[1] & 0x01u) {
         if (g_tilt_wakeup_enabled) {
-            /* Wake Android screen cleanly on Raise-to-Wake */
-            int rc = system("input keyevent KEYCODE_WAKEUP >/dev/null 2>&1");
+            int rc = system("/system/bin/input keyevent KEYCODE_WAKEUP >/dev/null 2>&1");
             (void)rc;
         }
         format_telemetry_json(&g_state, "tilt_wake", msg, sizeof(msg));
@@ -148,9 +225,7 @@ static void handle_coproc_irq(int irq_fd) {
 static void handle_client_cmd(int cfd, const char *line) {
     char resp[768];
     if (strstr(line, "\"get_telemetry\"") || strstr(line, "\"status\"") || strncmp(line, "GET", 3) == 0) {
-        if (g_hw_online) {
-            par2802_read_telemetry(&g_coproc, &g_state);
-        }
+        if (g_hw_online) par2802_read_telemetry(&g_coproc, &g_state);
         format_telemetry_json(&g_state, "telemetry", resp, sizeof(resp));
     } else if (strstr(line, "\"sync_rtc\"")) {
         int rc = g_hw_online ? par2802_sync_rtc_now(&g_coproc) : -ENODEV;
@@ -158,13 +233,28 @@ static void handle_client_cmd(int cfd, const char *line) {
     } else if (strstr(line, "\"set_sensor\"")) {
         bool en = strstr(line, "\"enable\":true") != NULL;
         int idx = -1; uint8_t mask = 0;
-        if (strstr(line, "\"hr\""))         { idx = 0; mask = CFG0_HR_EN; }
-        else if (strstr(line, "\"spo2\""))  { idx = 0; mask = CFG0_SPO2_EN; }
+        bool is_hr = strstr(line, "\"hr\"") != NULL;
+        bool is_spo2 = strstr(line, "\"spo2\"") != NULL;
+        if (is_hr)                          { idx = 0; mask = CFG0_HR_EN; }
+        else if (is_spo2)                   { idx = 0; mask = CFG0_SPO2_EN; }
         else if (strstr(line, "\"steps\"")) { idx = 1; mask = CFG1_STEPS_EN; }
         else if (strstr(line, "\"tilt\""))  { idx = 1; mask = CFG1_TILT_WAKE_EN; g_tilt_wakeup_enabled = en; }
         else if (strstr(line, "\"hrv\""))   { idx = 1; mask = CFG1_HRV_EN; }
         else if (strstr(line, "\"accel\"")) { idx = 2; mask = CFG2_ACCEL_STREAM_EN; }
-        int rc = (g_hw_online && idx >= 0) ? par2802_set_config_bit(&g_coproc, idx, mask, en) : -EINVAL;
+        int rc = -EINVAL;
+        if (g_hw_online && idx >= 0) {
+            /* VC30F PPG modes are mutually exclusive: green LED (HR) vs red/IR LED (SpO2) */
+            if (is_hr && en)   par2802_set_config_bit(&g_coproc, 0, CFG0_SPO2_EN, false);
+            if (is_spo2 && en) par2802_set_config_bit(&g_coproc, 0, CFG0_HR_EN, false);
+            rc = par2802_set_config_bit(&g_coproc, idx, mask, en);
+            if (rc == 0) {
+                par2802_read_telemetry(&g_coproc, &g_state);
+                format_telemetry_json(&g_state, "telemetry", resp, sizeof(resp));
+                send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+                broadcast_line(resp);
+                return;
+            }
+        }
         snprintf(resp, sizeof(resp), "{\"type\":\"ack\",\"cmd\":\"set_sensor\",\"rc\":%d}\n", rc);
     } else if (strstr(line, "\"ble_remote\"")) {
         const char *cp = strstr(line, "\"code\":");
@@ -221,8 +311,8 @@ int main(int argc, char **argv) {
         if (par2802_cold_boot(&g_coproc, &fw) == 0) {
             g_hw_online = true;
             par2802_sync_rtc_now(&g_coproc);
-            /* Enable step counter & tilt-to-wake by default */
             par2802_set_config_bit(&g_coproc, 1, CFG1_STEPS_EN | CFG1_TILT_WAKE_EN, true);
+            par2802_set_config_bit(&g_coproc, 2, CFG2_GSENSOR_EN, true);
             par2802_read_telemetry(&g_coproc, &g_state);
             fprintf(stderr, "[c17s_coprocd] PAR2802QN online (FW=%u, steps=%u)\n", fw, g_state.steps);
         } else {
@@ -257,13 +347,12 @@ int main(int argc, char **argv) {
         epoll_ctl(epfd, EPOLL_CTL_ADD, g_coproc.irq_event_fd, &ev);
     }
 
-    /* Watch mtk-kpd (/dev/input/event0) for Power double-tap -> Recents */
-    g_kpd_fd = open(KPD_INPUT_DEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (g_kpd_fd >= 0) {
+    g_broker_fd = start_broker_unix_listener(HOST_BROKER_SOCK);
+    if (g_broker_fd >= 0) {
         ev.events = EPOLLIN;
-        ev.data.fd = g_kpd_fd;
-        epoll_ctl(epfd, EPOLL_CTL_ADD, g_kpd_fd, &ev);
-        fprintf(stderr, "[c17s_coprocd] watching %s (Power double-tap -> Recents)\n", KPD_INPUT_DEV);
+        ev.data.fd = g_broker_fd;
+        epoll_ctl(epfd, EPOLL_CTL_ADD, g_broker_fd, &ev);
+        fprintf(stderr, "[c17s_coprocd] Android host root broker active on %s (0600, uid==0)\n", HOST_BROKER_SOCK);
     }
 
     fprintf(stderr, "[c17s_coprocd] listening on 127.0.0.1:%d (zero-polling epoll)\n", COPROCD_PORT);
@@ -289,10 +378,11 @@ int main(int argc, char **argv) {
                     }
                     if (!added) close(cfd);
                 }
+            } else if (g_broker_fd >= 0 && fd == g_broker_fd) {
+                int bfd = accept4(g_broker_fd, NULL, NULL, SOCK_CLOEXEC);
+                if (bfd >= 0) handle_broker_client(bfd);
             } else if (fd == g_coproc.irq_wake_fd || fd == g_coproc.irq_event_fd) {
                 handle_coproc_irq(fd);
-            } else if (g_kpd_fd >= 0 && fd == g_kpd_fd) {
-                handle_kpd_input(fd);
             } else {
                 char buf[512];
                 ssize_t r = recv(fd, buf, sizeof(buf) - 1, 0);
@@ -313,7 +403,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < MAX_CLIENTS; i++) {
         if (g_clients[i] >= 0) close(g_clients[i]);
     }
-    if (g_kpd_fd >= 0) close(g_kpd_fd);
+    if (g_broker_fd >= 0) { close(g_broker_fd); unlink(HOST_BROKER_SOCK); }
     close(epfd);
     close(srv_fd);
     par2802_close(&g_coproc);

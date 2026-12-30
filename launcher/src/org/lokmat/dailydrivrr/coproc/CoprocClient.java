@@ -42,6 +42,8 @@ public class CoprocClient implements SensorEventListener {
         public int distance;
         public int calories;
         public boolean hrEnabled;
+        public boolean spo2Enabled;
+        public boolean stepsEnabled = true;
         public boolean tiltEnabled = true;
     }
 
@@ -54,7 +56,8 @@ public class CoprocClient implements SensorEventListener {
 
     private final Context context;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final ExecutorService ioExec = Executors.newSingleThreadExecutor();
+    private final ExecutorService pollExec = Executors.newSingleThreadExecutor();
+    private final ExecutorService cmdExec = Executors.newSingleThreadExecutor();
     private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
     private final Telemetry latest = new Telemetry();
     private volatile boolean running = false;
@@ -81,7 +84,7 @@ public class CoprocClient implements SensorEventListener {
         if (running) return;
         running = true;
         setupFallbackSensors();
-        ioExec.execute(this::pollLoop);
+        pollExec.execute(this::pollLoop);
     }
 
     public void stop() {
@@ -137,20 +140,34 @@ public class CoprocClient implements SensorEventListener {
     }
 
     public void setSensor(String sensor, boolean enable) {
-        if ("hr".equals(sensor)) latest.hrEnabled = enable;
-        if ("tilt".equals(sensor)) latest.tiltEnabled = enable;
+        if ("hr".equals(sensor)) {
+            latest.hrEnabled = enable;
+            if (enable) latest.spo2Enabled = false;
+        } else if ("spo2".equals(sensor)) {
+            latest.spo2Enabled = enable;
+            if (enable) latest.hrEnabled = false;
+        } else if ("tilt".equals(sensor)) {
+            latest.tiltEnabled = enable;
+        } else if ("steps".equals(sensor)) {
+            latest.stepsEnabled = enable;
+        }
+        notifyListeners();
         String payload = "{\"cmd\":\"set_sensor\",\"sensor\":\"" + sensor + "\",\"enable\":" + enable + "}\n";
-        ioExec.execute(() -> fetchOnce(payload));
+        cmdExec.execute(() -> fetchOnce(payload));
     }
 
     public void syncRtc() {
-        ioExec.execute(() -> fetchOnce("{\"cmd\":\"sync_rtc\"}\n"));
+        cmdExec.execute(() -> fetchOnce("{\"cmd\":\"sync_rtc\"}\n"));
+    }
+
+    public void reprobe() {
+        cmdExec.execute(() -> fetchOnce("{\"cmd\":\"reprobe\"}\n"));
     }
 
     private boolean fetchOnce(String requestLine) {
         try (Socket sock = new Socket()) {
-            sock.connect(new InetSocketAddress(HOST, PORT), 600);
-            sock.setSoTimeout(1200);
+            sock.connect(new InetSocketAddress(HOST, PORT), 1000);
+            sock.setSoTimeout(3500);
             OutputStream os = sock.getOutputStream();
             os.write(requestLine.getBytes(StandardCharsets.UTF_8));
             os.flush();
@@ -164,6 +181,10 @@ public class CoprocClient implements SensorEventListener {
                 latest.fwVersion = obj.optInt("fw_version", 0);
                 latest.bleMac = obj.optString("ble_mac", latest.bleMac);
                 latest.bleConnected = obj.optBoolean("ble_connected", false);
+                if (obj.has("hr_enabled")) latest.hrEnabled = obj.optBoolean("hr_enabled", latest.hrEnabled);
+                if (obj.has("spo2_enabled")) latest.spo2Enabled = obj.optBoolean("spo2_enabled", latest.spo2Enabled);
+                if (obj.has("steps_enabled")) latest.stepsEnabled = obj.optBoolean("steps_enabled", latest.stepsEnabled);
+                if (obj.has("tilt_enabled")) latest.tiltEnabled = obj.optBoolean("tilt_enabled", latest.tiltEnabled);
                 latest.liveHrBpm = obj.optInt("live_hr_bpm", 0);
                 latest.lastHrBpm = obj.optInt("last_hr_bpm", 0);
                 latest.onWrist = obj.optBoolean("on_wrist", false);

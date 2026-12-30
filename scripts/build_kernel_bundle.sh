@@ -20,7 +20,7 @@ WORK_OUT="/tmp/c17s_daily_out"
 WORK_EXT="/tmp/c17s_daily_ext"
 OUT_BUNDLE="${REPO_ROOT}/prebuilt/kernel"
 
-export PATH="${CLANG_BIN}:${GCC_BIN}:${PATH}"
+export PATH="${CLANG_BIN}:${GCC_BIN}:/usr/sbin:/sbin:${PATH}"
 export ARCH=arm64
 export SUBARCH=arm64
 export CROSS_COMPILE="aarch64-linux-android-"
@@ -38,17 +38,17 @@ if [ "${KEEP_OUT:-0}" != "1" ]; then
     rm -rf "${WORK_OUT}"
     mkdir -p "${WORK_OUT}/certs"
     cp -f "${AOSP_WORK}/out_kernel_c17s_ksu/.config" "${WORK_OUT}/.config"
-    cp -f "${MOD_KEY}" "${WORK_OUT}/certs/signing_key.pem"
-    chmod 0600 "${WORK_OUT}/certs/signing_key.pem"
     cat "${REPO_ROOT}/configs/daily_driver.fragment" >> "${WORK_OUT}/.config"
+    # Point CONFIG_MODULE_SIG_KEY directly to persistent project key so kernel Makefile NEVER regenerates an ephemeral key
+    sed -i "s|^CONFIG_MODULE_SIG_KEY=.*|CONFIG_MODULE_SIG_KEY=\"${MOD_KEY}\"|" "${WORK_OUT}/.config"
 fi
 
 make -C "${WORK_SRC}" O="${WORK_OUT}" \
     CC=clang HOSTCC=gcc HOSTCFLAGS="-fcommon" \
     olddefconfig
 
-echo "=== Verifying Daily DrivrR Kconfig flags ==="
-grep -E "^CONFIG_C17S_COPROC_PWR=y|^CONFIG_I2C_CHARDEV=y|^CONFIG_GPIOLIB=y|^CONFIG_BT_HCIUART_H4=y|^CONFIG_KSU=y" "${WORK_OUT}/.config"
+echo "=== Verifying Daily DrivrR Kconfig flags & persistent module signing key ==="
+grep -E "^CONFIG_C17S_COPROC_PWR=y|^CONFIG_I2C_CHARDEV=y|^CONFIG_GPIOLIB=y|^CONFIG_BT_HCIUART_H4=y|^CONFIG_KSU=y|^CONFIG_MODULE_SIG_KEY=" "${WORK_OUT}/.config"
 
 echo "[2/6] Compiling kernel Image.gz-dtb & DTBs (-j${NPROC})..."
 make -C "${WORK_SRC}" O="${WORK_OUT}" \
@@ -138,7 +138,7 @@ make -C "${WORK_SRC}" "${MOD_COMMON_FLAGS[@]}" M="${CONN_BASE}/gps" \
 make -C "${WORK_SRC}" "${MOD_COMMON_FLAGS[@]}" M="${CONN_BASE}/gps" \
     KBUILD_EXTRA_SYMBOLS="${CONN_BASE}/common/Module.symvers" -j"${NPROC}" modules
 
-echo "[5/6] Stripping debug symbols BEFORE RSA-4096 SHA-256 signing all 5 .ko modules..."
+echo "[5/6] Stripping debug symbols BEFORE RSA-4096 SHA-256 signing all 5 .ko modules with persistent key..."
 for ko in \
     "${CONN_BASE}/common/wmt_drv.ko" \
     "${CONN_BASE}/wlan/adaptor/wmt_chrdev_wifi.ko" \
@@ -149,14 +149,41 @@ for ko in \
     dst="${OUT_BUNDLE}/modules/${base}"
     cp -f "${ko}" "${dst}"
     aarch64-linux-android-strip --strip-debug "${dst}"
-    "${WORK_OUT}/scripts/sign-file" sha256 "${WORK_OUT}/certs/signing_key.pem" "${WORK_OUT}/certs/signing_key.x509" "${dst}"
+    "${WORK_OUT}/scripts/sign-file" sha256 "${MOD_KEY}" "${WORK_OUT}/certs/signing_key.x509" "${dst}"
 done
 
-echo "[6/6] Running static verification gates..."
+echo "[6/6] Running strict static verification gates (merged DTB + persistent sig_key + symbols)..."
 grep -q "c17s_coproc_pwr_probe" "${WORK_OUT}/System.map" && echo "GATE PASS: c17s_coproc_pwr_probe present in System.map"
-dtc -I dtb -O dts "${C17S_DTB}" 2>/dev/null | grep -q "lokmat,c17s-coproc-pwr" && echo "GATE PASS: lokmat,c17s-coproc-pwr node verified in c17s.dtb / dtbo.img"
+
+# Gate 2: Merge dtb.img payload + dtbo.img payload and verify /c17s_coproc_pwr exists in MERGED DTB!
+MERGED_DTB="${WORK_OUT}/merged_verify.dtb"
+if command -v fdtoverlay >/dev/null 2>&1; then
+    fdtoverlay -i "${MTK_DTB}" -o "${MERGED_DTB}" "${C17S_DTB}"
+else
+    "${WORK_SRC}/scripts/dtc/ufdt_apply_overlay" "${MTK_DTB}" "${C17S_DTB}" "${MERGED_DTB}"
+fi
+MERGED_DTS="$(dtc -I dtb -O dts "${MERGED_DTB}" 2>/dev/null)"
+echo "${MERGED_DTS}" | grep -A 10 "c17s_coproc_pwr {" | grep -q 'compatible = "lokmat,c17s-coproc-pwr"' || {
+    echo "GATE FAIL: /c17s_coproc_pwr missing in MERGED DTB!" >&2
+    exit 1
+}
+echo "${MERGED_DTS}" | grep -A 10 "c17s_coproc_pwr {"
+echo "GATE PASS: /c17s_coproc_pwr verified in MERGED DTB with resolved phandles!"
+
+# Gate 3: Verify ALL 5 .ko modules carry exact persistent signing key serial (0A:3D:30:AB...)
+EXPECTED_SERIAL="$(openssl x509 -in "${MOD_KEY}" -noout -serial | sed 's/^serial=//; s/\(..\)/\1:/g; s/:$//' | tr '[:lower:]' '[:upper:]')"
+echo "Expected persistent module key serial: ${EXPECTED_SERIAL}"
 for ko in "${OUT_BUNDLE}/modules/"*.ko; do
-    tail -c 64 "${ko}" | grep -qa "Module signature appended" && echo "GATE PASS: CMS signature present on $(basename "${ko}") ($(stat -c%s "${ko}") B)"
+    base="$(basename "${ko}")"
+    tail -c 64 "${ko}" | grep -qa "Module signature appended" || { echo "GATE FAIL: No CMS sig on ${base}" >&2; exit 1; }
+    ACTUAL_KEY="$(modinfo -F sig_key "${ko}" 2>/dev/null | tr '[:lower:]' '[:upper:]')"
+    echo "  ${base}: sig_key=${ACTUAL_KEY}"
+    if [[ "${ACTUAL_KEY}" != "${EXPECTED_SERIAL}" ]]; then
+        echo "GATE FAIL: ${base} sig_key (${ACTUAL_KEY}) != persistent key (${EXPECTED_SERIAL})!" >&2
+        exit 1
+    fi
 done
+echo "GATE PASS: All 5 .ko modules signed with exact persistent project key (${EXPECTED_SERIAL})!"
+
 ls -lh "${OUT_BUNDLE}/Image.gz-dtb" "${OUT_BUNDLE}/dtb.img" "${OUT_BUNDLE}/dtbo.img" "${OUT_BUNDLE}/modules/"*.ko
 echo "KERNEL_BUNDLE_BUILD_COMPLETE"

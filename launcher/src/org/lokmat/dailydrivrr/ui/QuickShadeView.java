@@ -46,7 +46,8 @@ public class QuickShadeView extends LinearLayout {
 
     private final LinearLayout notifContainer;
     private final TextView sensorBanner;
-    private final Button tileWifi, tileBt, tileTorch, tileDnd, tileRotate, tileRecents, tileHr, tileTilt, tilePolicy;
+    private final Button tileWifi, tileBt, tileTorch, tileDnd, tileRotate, tileRecents,
+            tileHr, tileSpo2, tileTilt, tilePolicy, tileSyncRtc, tileReprobe;
     private boolean torchOn = false;
 
     public QuickShadeView(Context context, CoprocClient coproc, AgentBridge agent, ShadeCallback cb) {
@@ -107,20 +108,30 @@ public class QuickShadeView extends LinearLayout {
             if (callback != null) callback.onOpenRecentsRequested();
         });
         tileHr = makeTile("HR PPG", v -> toggleHr());
+        tileSpo2 = makeTile("SpO2", v -> toggleSpo2());
         tileTilt = makeTile("TILT", v -> toggleTilt());
         tilePolicy = makeTile("KSU TIER", v -> {
             String next = agent.cyclePolicyTier();
             refreshTiles();
             if (callback != null) callback.onPolicyChanged(next);
         });
+        tileSyncRtc = makeTile("SYNC RTC", v -> {
+            coproc.syncRtc();
+            Toast.makeText(ctx, "Synced MCU RTC", Toast.LENGTH_SHORT).show();
+        });
+        tileReprobe = makeTile("MCU SYNC", v -> {
+            coproc.reprobe();
+            Toast.makeText(ctx, "Probing PixArt MCU (~7s)...", Toast.LENGTH_SHORT).show();
+        });
 
         for (Button b : new Button[]{
                 tileWifi, tileBt, tileTorch,
                 tileDnd, tileRotate, tileRecents,
-                tileHr, tileTilt, tilePolicy}) {
+                tileHr, tileSpo2, tileTilt,
+                tilePolicy, tileSyncRtc, tileReprobe}) {
             GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
             lp.width = 0;
-            lp.height = 68;
+            lp.height = 62;
             lp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
             lp.setMargins(4, 4, 4, 4);
             b.setLayoutParams(lp);
@@ -352,6 +363,7 @@ public class QuickShadeView extends LinearLayout {
 
         styleTile(tileRecents, "▢\nRECENTS", false);
         styleTile(tileHr, "HR PPG\n" + (coproc.getLatest().hrEnabled ? "ON" : "OFF"), coproc.getLatest().hrEnabled);
+        styleTile(tileSpo2, "SpO2\n" + (coproc.getLatest().spo2Enabled ? "ON" : "OFF"), coproc.getLatest().spo2Enabled);
         styleTile(tileTilt, "TILT\n" + (coproc.getLatest().tiltEnabled ? "ON" : "OFF"), coproc.getLatest().tiltEnabled);
 
         String tier = agent.getPolicyTier();
@@ -359,6 +371,8 @@ public class QuickShadeView extends LinearLayout {
                 : ("confirm_root".equals(tier) ? "CONFIRM"
                 : ("daily_driver".equals(tier) ? "DAILY" : "READONLY"));
         styleTile(tilePolicy, "AI MODE\n" + shortTier, "ksu_unrestricted".equals(tier));
+        styleTile(tileSyncRtc, "MCU\nRTC", false);
+        styleTile(tileReprobe, "MCU\n" + (coproc.getLatest().hardwareReady ? "ONLINE" : "PROBE"), coproc.getLatest().hardwareReady);
     }
 
     @SuppressWarnings("deprecation")
@@ -438,6 +452,12 @@ public class QuickShadeView extends LinearLayout {
     private void toggleHr() {
         boolean next = !coproc.getLatest().hrEnabled;
         coproc.setSensor("hr", next);
+        refreshTiles();
+    }
+
+    private void toggleSpo2() {
+        boolean next = !coproc.getLatest().spo2Enabled;
+        coproc.setSensor("spo2", next);
         refreshTiles();
     }
 

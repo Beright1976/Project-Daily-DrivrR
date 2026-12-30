@@ -13,10 +13,11 @@
 #include <pthread.h>
 
 #define PAR2802_I2C_DEV         "/dev/i2c-4"
-#define PAR2802_I2C_ADDR        0x60
+#define PAR2802_I2C_ADDR_DEF    0x60 /* Factory wiite_corp_i2c_probe forces client->addr=0xe0 -> (0xe0<<1)&0xff=0xc0 == 0x60<<1 */
 #define PAR2802_UART_DEV        "/dev/ttyS1"
 #define PAR2802_GPIOCHIP_DEV    "/dev/gpiochip0"
 #define PAR2802_PWR_SYSFS       "/sys/devices/platform/c17s_coproc_pwr/power_on"
+#define PAR2802_PINCTRL_SYSFS   "/sys/devices/platform/c17s_coproc_pwr/pinctrl_mode"
 
 #define PAR2802_GPIO_VDD18      10  /* Active-HIGH: 1 = VDD18 ON */
 #define PAR2802_GPIO_WAKE       4   /* Active-LOW:  0 = AWAKE, 1 = DEEP SLEEP */
@@ -106,6 +107,7 @@ typedef struct {
 
 typedef struct {
     int i2c_fd;
+    uint8_t i2c_addr;      /* Active 7-bit I2C4 address (auto-detected) */
     int gpio_out_fd;       /* linehandle for GPIO 10 (idx 0) & GPIO 4 (idx 1) */
     int irq_wake_fd;       /* lineevent fd for GPIO 8 */
     int irq_event_fd;      /* lineevent fd for GPIO 6 */
@@ -152,6 +154,9 @@ int par2802_uart_transact(par2802_ctx_t *ctx, uint32_t baud,
                           uint8_t dir, uint8_t cmd,
                           const uint8_t *tx_payload, size_t tx_len,
                           uint8_t *rx_buf, size_t rx_cap, int timeout_ms);
+
+/* Power-on I2C4 bus scan (0x03..0x77) while holding VDD18=1, WAKE=0 */
+int par2802_scan_bus(par2802_ctx_t *ctx, int settle_ms);
 
 /* Self-test for CRC-16 and framing (no hardware needed) */
 int par2802_protocol_selftest(void);

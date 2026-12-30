@@ -1,29 +1,40 @@
 #!/system/bin/sh
-# Project Daily DrivrR — On-Device Persistent Service Starter (runs as root)
-DIR=/data/local/tmp/daily_drivrr
+# Project Daily DrivrR — Clean Host Service Starter (0700 /data/adb/daily_drivrr)
+# Starts ONLY c17s_coprocd (PixArt PAR2802QN hardware daemon on 127.0.0.1:7172).
+# AI Agent runs 100% natively inside DailyDrivrR-Launcher (zero Kali chroot required).
+BASE=/data/adb/daily_drivrr
+BIN="$BASE/bin"
+RUN="$BASE/run"
+LOGS="$BASE/logs"
 
-# Stop existing instances cleanly via PID files
-if [ -f "$DIR/coprocd.pid" ]; then
-    kill "$(cat "$DIR/coprocd.pid")" 2>/dev/null || true
-    rm -f "$DIR/coprocd.pid"
+umask 077
+mkdir -p "$BIN" "$RUN" "$LOGS"
+chmod 0700 "$BASE" "$BIN" "$RUN" "$LOGS"
+
+# Clean up any legacy world-writable /data/local/tmp staging directory
+rm -rf /data/local/tmp/daily_drivrr 2>/dev/null || true
+
+# Stop any prior instance cleanly
+if [ -f "$RUN/coprocd.pid" ]; then
+    kill "$(cat "$RUN/coprocd.pid")" 2>/dev/null || true
+    rm -f "$RUN/coprocd.pid"
 fi
-if [ -f "$DIR/agentd.pid" ]; then
-    kill "$(cat "$DIR/agentd.pid")" 2>/dev/null || true
-    rm -f "$DIR/agentd.pid"
+if [ -f "$RUN/agentd.pid" ]; then
+    kill "$(cat "$RUN/agentd.pid")" 2>/dev/null || true
+    rm -f "$RUN/agentd.pid"
 fi
+pkill c17s_coprocd 2>/dev/null || true
 sleep 1
 
-# Disable stock double-tap-power-to-camera so c17s_coprocd opens Recents cleanly
-settings put secure camera_double_tap_power_gesture_disabled 1 2>/dev/null || true
-
-# Start PixArt PAR2802QN + Power Double-Tap Recents daemon detached from ADB session
-setsid "$DIR/c17s_coprocd" >"$DIR/coprocd.log" 2>&1 </dev/null &
-echo $! >"$DIR/coprocd.pid"
-
-# Start R1-inspired AI Agent Gateway (127.0.0.1:7171) inside Kali chroot, detached via setsid
-if [ -x /data/local/nhsystem/kalifs/usr/bin/python3 ]; then
-    cp "$DIR/dd_agentd.py" /data/local/nhsystem/kalifs/tmp/dd_agentd.py
-    setsid chroot /data/local/nhsystem/kalifs /usr/bin/python3 /tmp/dd_agentd.py >"$DIR/agentd.log" 2>&1 </dev/null &
-    echo $! >"$DIR/agentd.pid"
+# Wait briefly for Android boot completion when invoked from service.d
+if [ "$(getprop sys.boot_completed)" != "1" ]; then
+    for _i in 1 2 3 4 5 6 7 8 9 10; do
+        [ "$(getprop sys.boot_completed)" = "1" ] && break
+        sleep 2
+    done
 fi
+
+# Start PixArt PAR2802QN Coprocessor Daemon (127.0.0.1:7172, zero-polling epoll)
+setsid "$BIN/c17s_coprocd" >"$LOGS/coprocd.log" 2>&1 </dev/null &
+echo $! >"$RUN/coprocd.pid"
 sleep 1

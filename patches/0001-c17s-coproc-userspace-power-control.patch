@@ -15,18 +15,18 @@ Immutable Hardware Safety Policy:
 - Defaults rail OFF at boot to preserve multi-day standby battery life until
   c17s_coprocd requests power.
 ---
- arch/arm64/boot/dts/mediatek/c17s.dts |  45 +++++++++
- drivers/misc/Kconfig                  |  11 +++
+ arch/arm64/boot/dts/mediatek/c17s.dts |  49 +++++++
+ drivers/misc/Kconfig                  |   9 ++
  drivers/misc/Makefile                 |   1 +
- drivers/misc/c17s_coproc_pwr.c        | 193 ++++++++++++++++++++++++++++++++++
- 4 files changed, 250 insertions(+)
+ drivers/misc/c17s_coproc_pwr.c        | 225 ++++++++++++++++++++++++++++++++++
+ 4 files changed, 284 insertions(+)
  create mode 100644 drivers/misc/c17s_coproc_pwr.c
 
 diff --git a/arch/arm64/boot/dts/mediatek/c17s.dts b/arch/arm64/boot/dts/mediatek/c17s.dts
 index 1111111..2222222 100644
 --- a/arch/arm64/boot/dts/mediatek/c17s.dts
 +++ b/arch/arm64/boot/dts/mediatek/c17s.dts
-@@ -750,3 +750,47 @@
+@@ -750,3 +750,52 @@
  	cam1_vcamio-supply = <&mt_pmic_vcamio_ldo_reg>;
  	status = "okay";
  };
@@ -65,13 +65,18 @@ index 1111111..2222222 100644
 +};
 +
 +/ {
-+	c17s_coproc_pwr: c17s_coproc_pwr {
-+		compatible = "lokmat,c17s-coproc-pwr";
-+		vhrs-supply = <&mt_pmic_vmch_ldo_reg>;
-+		pinctrl-names = "af", "gpio";
-+		pinctrl-0 = <&c17s_coproc_pins_af>;
-+		pinctrl-1 = <&c17s_coproc_pins_gpio>;
-+		status = "okay";
++	fragment@100 {
++		target-path = "/";
++		__overlay__ {
++			c17s_coproc_pwr: c17s_coproc_pwr {
++				compatible = "lokmat,c17s-coproc-pwr";
++				vhrs-supply = <&mt_pmic_vmch_ldo_reg>;
++				pinctrl-names = "af", "gpio";
++				pinctrl-0 = <&c17s_coproc_pins_af>;
++				pinctrl-1 = <&c17s_coproc_pins_gpio>;
++				status = "okay";
++			};
++		};
 +	};
 +};
 diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
